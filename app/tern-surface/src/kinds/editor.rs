@@ -913,8 +913,7 @@ impl Ed {
 
 	/// The text and caret native editing works on at `now`: the program's
 	/// newest expected state ([`editing::Predict`]), else the text it last
-	/// sent with the caret drawn. `None` before the first draw. A secret's
-	/// is its value, whose offsets are those of its dots.
+	/// sent with the caret drawn. `None` before the first draw.
 	fn state(&self, now: f64) -> Option<(&str, usize)> {
 		if let Some(u) = &self.unsent {
 			return Some((u.draft.text.as_str(), u.draft.cursor));
@@ -923,12 +922,7 @@ impl Ed {
 			return Some((e.text.as_str(), e.cursor));
 		}
 		let d = self.drawn.as_ref()?;
-		Some((self.value(&d.text), self.cursor))
-	}
-
-	/// The program's text drawn as `shown`: a secret's own, not its dots.
-	fn value<'a>(&'a self, shown: &'a str) -> &'a str {
-		self.secret.as_deref().unwrap_or(shown)
+		Some((d.text.as_str(), self.cursor))
 	}
 
 	/// Where the caret lands (UTF-16) once the program shows what is typed and
@@ -945,14 +939,16 @@ impl Ed {
 			.map(|(text, cursor)| Echo { text: text.to_owned(), cursor })
 	}
 
-	/// Expects the program to show `next` after input sent just now.
+	/// Expects the program to show `next` after input sent just now. Never
+	/// for a field drawn as dots, whose drawing is not its text.
 	fn expect(&mut self, next: Echo, splice: Option<Splice>) {
-		let Some(d) = &self.drawn else { return };
-		let text = self.secret.as_ref().unwrap_or(&d.text);
+		let (Some(d), false) = (&self.drawn, self.masked()) else {
+			return;
+		};
 		let reported = self.reported;
 		self
 			.predict
-			.expect(|| Echo { text: text.clone(), cursor: reported }, next, splice);
+			.expect(|| Echo { text: d.text.clone(), cursor: reported }, next, splice);
 	}
 
 	fn expect_edit(&mut self, next: Echo, from: usize, to: usize, inserted: usize) {
@@ -1040,20 +1036,14 @@ impl Ed {
 	}
 
 	/// The typing drawn at the caret over program text `text`: kept or sent
-	/// for the program ([`Ahead::shown`]), else the typing expected there
-	/// ([`Ed::expected_typing`]); as dots while [`Ed::masked`].
+	/// for the program ([`Ahead::shown`], as dots while [`Ed::masked`]), else
+	/// the typing expected there ([`Ed::expected_typing`]).
 	fn ahead_shown(&self, text: &str, now: f64) -> Cow<'_, str> {
-		let ahead = if self.ahead.sent.is_empty() && self.ahead.kept.is_empty() {
-			let typed = self.expected_typing(self.value(text), now);
-			Cow::Borrowed(typed.unwrap_or_default())
-		} else {
-			Cow::Owned(self.ahead.shown())
-		};
-		if self.masked() {
-			Cow::Owned(mask(&ahead))
-		} else {
-			ahead
+		if self.ahead.sent.is_empty() && self.ahead.kept.is_empty() {
+			return Cow::Borrowed(self.expected_typing(text, now).unwrap_or_default());
 		}
+		let ahead = self.ahead.shown();
+		Cow::Owned(if self.masked() { mask(&ahead) } else { ahead })
 	}
 
 	/// What the newest expectation types at the caret over program text
@@ -1304,13 +1294,8 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	if redrawn || ed.showing != showing {
 		show_eye(ui, el, ed.eye, showing);
 	}
-	// A secret can change without changing its dots, and vice versa.
-	let edited = ed.drawn.as_ref().is_some_and(|d| ed.value(&d.text) != text);
-	let was_masked = ed.masked();
 	ed.showing = showing;
 	ed.secret = secret.then(|| text.to_owned());
-	// Word drags use byte offsets into the drawing, not the value.
-	let changed = edited || was_masked != ed.masked();
 	let shown: Cow<'_, str> = if ed.masked() {
 		Cow::Owned(mask(text))
 	} else {
@@ -1386,12 +1371,13 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 		ed.ahead.send(text)
 	};
 	let started = ed.highlight(text, grammar.filter(|_| p.bool("highlight") != Some(false)));
+	let edited = ed.drawn.as_ref().is_some_and(|d| d.text != shown);
 	if !markdown {
 		ed.preview = None;
 	} else if edited || ed.preview.is_none() {
 		ed.preview = Some(Preview::parse(text));
 	}
-	if changed || ed.focused != focused {
+	if edited || ed.focused != focused {
 		ed.revealed = None;
 	}
 	ed.focused = focused;
@@ -1401,20 +1387,20 @@ pub fn render(cx: &mut Cx<'_>, node: &Node, m: &mut Mounted, pass: Pass) {
 	ed.expire_prediction(ui.now);
 	let foreseen = ed.predict.newest().is_some_and(|e| e.text == text);
 	let pending_text = ed.predict.has_splices();
-	// Keys go to the field the program focuses: input sent to this one went
-	// elsewhere.
-	if focused {
-		ed.predict.reconcile(text, cursor, ui.now);
-	} else {
+	// A secret's drawing is not its text, and keys go to the field the
+	// program focuses: input sent to this one went elsewhere.
+	if ed.masked() || !focused {
 		ed.clear_prediction();
+	} else {
+		ed.predict.reconcile(text, cursor, ui.now);
 	}
 	// A partial echo leaves the rest of the predicted edits in the queue.
 	let unexpected = !foreseen && ed.predict.newest().is_none();
-	if changed {
-		ed.edits += u64::from(edited && unexpected);
+	if edited {
+		ed.edits += u64::from(unexpected);
 		ed.word = None;
 	}
-	if ((changed || pending_text) && unexpected) || mode.is_some() || readonly {
+	if ((edited || pending_text) && unexpected) || mode.is_some() || readonly {
 		ed.sel = None;
 		ed.word = None;
 		ed.goal = None;
@@ -1749,10 +1735,6 @@ fn edit_plan(
 	let d = ed.drawn.as_ref()?;
 	let flow = ed.text?;
 	let (text, cursor) = ed.state(ui.now)?;
-	// Masked, it edits the dots: Copy takes no password, and word keys do not
-	// tell where its words are.
-	let dots = ed.masked().then(|| mask(text));
-	let text = dots.as_deref().unwrap_or(text);
 	let current = !ui.styles().dirty && !ui.layout().dirty && d.text == text;
 	let mut goal = ed.goal;
 	let mut drawn_at = |at, m| {
@@ -1832,16 +1814,16 @@ pub fn edit(
 	Some(out)
 }
 
-/// On disconnect, keeps the editor's expected text as a draft for local
-/// edits ([`drafted`]) and reconnect ([`resend`]). Returns whether it did.
-///
-/// Replaying a password draft could overwrite keys the host never reports
-/// to [`sent`].
+/// The program's link is lost: what editor `m` expects it to show at `now`
+/// (input that may never reach it) becomes its unsent draft, which native
+/// editing edits here from now on ([`drafted`]) and which goes to the
+/// program once the link is back ([`resend`]). False when nothing changed:
+/// it expected nothing new, already kept a draft, or is a secret.
 pub fn go_offline(m: &mut Mounted, now: f64) -> bool {
 	let Some(ed) = m.get::<Ed>() else {
 		return false;
 	};
-	if ed.unsent.is_some() || ed.secret.is_some() || ed.predict.expired(now) {
+	if ed.unsent.is_some() || ed.masked() || ed.predict.expired(now) {
 		return false;
 	}
 	let ed = m.state::<Ed>();
@@ -3270,7 +3252,6 @@ fn flip_secret(st: &mut State, ui: &mut Document, id: &str) {
 	};
 	let showing = !ed.showing;
 	let text = if showing { real.to_owned() } else { mask(real) };
-	ed.word = None;
 	ed.showing = showing;
 	show_eye(ui, el, ed.eye, showing);
 	let ahead = ed.ahead_shown(&text, ui.now).into_owned();
@@ -3907,7 +3888,8 @@ pub struct Sheet {
 	field:    f32,
 	at:       Vec2,
 	cursor:   Option<usize>,
-	/// Compare edits only outside composition: a commit confirms the preedit.
+	/// None while composing, which a commit confirms, and for a secret, whose
+	/// drawing changes as it is shown or hidden.
 	edits:    Option<u64>,
 	revision: u64,
 	pending:  bool,
@@ -3958,7 +3940,9 @@ pub fn follow(
 		field:    ui.box_size(m.el).h,
 		at:       ed.map_or_default(|ed| ed.at),
 		cursor:   ed.map(|ed| ed.lands(ui.now)),
-		edits:    ed.filter(|ed| ed.preedit.is_none()).map(|ed| ed.edits),
+		edits:    ed
+			.filter(|ed| ed.preedit.is_none() && ed.secret.is_none())
+			.map(|ed| ed.edits),
 		revision: ui.scroll_revision(sheet),
 		pending:  false,
 	};

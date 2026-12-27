@@ -223,7 +223,9 @@ pub(super) fn reveal_focus(cx: &mut Cx<'_>) {
 		if moved {
 			cx.ui.scroll_into_view(m.el, ScrollBlock::Nearest);
 		}
-		kinds::editor::follow(cx.ui, node, m, sheet, cx.env.focused, explicit, &mut editing.revealed);
+		// A row held down stays put, so its release still picks it.
+		let typed = cx.env.focused && !cx.ui.matches(sheet, ":active");
+		kinds::editor::follow(cx.ui, node, m, sheet, typed, explicit, &mut editing.revealed);
 	} else {
 		// Where nothing scrolls, nothing stays scrolled away.
 		editing.revealed = None;

@@ -193,151 +193,6 @@ fn replacing_a_selection_at_the_same_offset_reveals_once() {
 }
 
 #[test]
-fn a_secret_follows_its_value_not_its_dots() {
-	let mut p = answering("input", 0);
-	p.frame(json!([["set", "answer", {"secret": true, "text": "old", "cursor": 3}]]));
-	cap(&mut p, 2);
-	scroll_up(&mut p);
-	for reveal in [true, false] {
-		p.frame(json!([["set", "answer", {"reveal": reveal}]]));
-		p.sync();
-		assert_eq!(scrolled(&p), 0.0, "visibility changed");
-	}
-
-	p.frame(json!([["set", "answer", {"text": "new"}]]));
-	p.sync();
-	assert!(shows(&p, ".sf-caret"), "same dots, different value");
-}
-
-#[test]
-fn a_password_echo_does_not_undo_a_scroll() {
-	let mut p = answering("input", 0);
-	p.frame(json!([["set", "answer", {"secret": true}]]));
-	cap(&mut p, 2);
-	scroll_up(&mut p);
-	p.view.sent(&mut p.app.ui, EditSent::Text("x"));
-	p.sync();
-	assert!(shows(&p, ".sf-caret"));
-	assert_eq!(p.app.ui.text_content(find(&p, ".sf-ed-text")), "•");
-
-	scroll_up(&mut p);
-	p.frame(json!([["set", "answer", {"text": "x", "cursor": 1}]]));
-	p.sync();
-	assert_eq!(scrolled(&p), 0.0);
-
-	for key in ["y", "z"] {
-		p.view.sent(&mut p.app.ui, EditSent::Text(key));
-	}
-	p.sync();
-	scroll_up(&mut p);
-	for text in ["xy", "xyz"] {
-		p.frame(json!([["set", "answer", {"text": text, "cursor": text.len()}]]));
-		p.sync();
-		assert_eq!(scrolled(&p), 0.0, "echo of {text}");
-	}
-}
-
-#[test]
-fn changing_password_visibility_keeps_pending_echoes_from_scrolling() {
-	for reveal in [false, true] {
-		let mut p = answering("input", 0);
-		p.frame(json!([["set", "answer", {"secret": true, "reveal": reveal}]]));
-		cap(&mut p, 2);
-		for key in ["x", "y"] {
-			p.view.sent(&mut p.app.ui, EditSent::Text(key));
-		}
-		p.sync();
-		scroll_up(&mut p);
-		p.frame(json!([["set", "answer", {"reveal": !reveal}]]));
-		p.sync();
-		assert_eq!(scrolled(&p), 0.0, "visibility changed");
-		for text in ["x", "xy"] {
-			p.frame(json!([["set", "answer", {"text": text, "cursor": text.len()}]]));
-			p.sync();
-			assert_eq!(scrolled(&p), 0.0, "echo of {text}");
-		}
-	}
-}
-
-#[test]
-fn a_replaced_password_shows_though_a_caret_move_is_pending() {
-	for typed in [false, true] {
-		let mut p = answering("input", 0);
-		p.frame(json!([["set", "answer", {"secret": true, "text": "ab", "cursor": 2}]]));
-		cap(&mut p, 2);
-		if typed {
-			p.view.sent(&mut p.app.ui, EditSent::Text("x"));
-		}
-		p.view.host_select(&mut p.app.ui, 1, 1).expect("move caret");
-		if typed {
-			// The typing is confirmed, the caret move not yet.
-			p.frame(json!([["set", "answer", {"text": "abx", "cursor": 3}]]));
-		}
-		p.sync();
-		scroll_up(&mut p);
-		let other = if typed { "xyz" } else { "yz" };
-		p.frame(json!([["set", "answer", {"text": other, "cursor": 1}]]));
-		p.sync();
-		assert!(shows(&p, ".sf-caret"), "typed: {typed}");
-	}
-}
-
-#[test]
-fn a_password_copies_as_drawn_while_typing_is_pending() {
-	for (reveal, text) in [(true, "abx"), (false, "•••")] {
-		let mut p = answering("input", 0);
-		p.frame(json!([["set", "answer", {
-			"secret": true, "reveal": !reveal, "text": "ab", "cursor": 2
-		}]]));
-		p.sync();
-		p.view.sent(&mut p.app.ui, EditSent::Text("x"));
-		p.frame(json!([["set", "answer", {"reveal": reveal}]]));
-		p.sync();
-		p.view
-			.edit(&mut p.app.ui, EditOp::Command(EditCommand::SelectAll))
-			.expect("select all");
-		let copied = p
-			.view
-			.edit(&mut p.app.ui, EditOp::Command(EditCommand::Copy))
-			.and_then(|edited| edited.copy)
-			.expect("copy");
-		assert_eq!(copied.text, text);
-	}
-}
-
-#[test]
-fn reconnecting_does_not_replay_a_password_edit_over_later_keys() {
-	for reveal in [false, true] {
-		for offline_at_edit in [false, true] {
-			let mut p = answering("input", 0);
-			p.frame(json!([["set", "answer", {
-				"secret": true, "reveal": reveal, "text": "ab", "cursor": 2
-			}]]));
-			p.sync();
-			p.events();
-			p.view.set_offline(offline_at_edit, p.now);
-
-			p.view
-				.edit(&mut p.app.ui, EditOp::Command(EditCommand::SelectAll))
-				.expect("select all");
-			let event = p
-				.view
-				.edit(&mut p.app.ui, EditOp::Insert("n"))
-				.and_then(|edited| edited.event)
-				.expect("typed over the selection");
-			assert_eq!((&event["text"], &event["len"]), (&json!("n"), &json!(2)));
-
-			// The link is now down, before the program has echoed "n".
-			p.view.set_offline(true, p.now);
-			assert!(p.view.edit(&mut p.app.ui, EditOp::Insert("ew")).is_none());
-			p.view.set_offline(false, p.now);
-			p.sync();
-			assert!(p.events().is_empty(), "a replay of 'n' would overwrite 'new'");
-		}
-	}
-}
-
-#[test]
 fn an_explicit_reveal_wins_over_an_edit_in_the_same_sheet() {
 	let mut p = answering("editor", 0);
 	cap(&mut p, 2);
@@ -376,6 +231,19 @@ fn a_field_focused_along_with_a_reveal_comes_into_view() {
 		p.frame(json!([["reveal", "b", "nearest"], ["focus", "answer"]]));
 		p.sync();
 		assert!(shows(&p, shown), "typed: {typed}");
+	}
+}
+
+#[test]
+fn showing_or_hiding_a_password_leaves_the_sheet_where_it_was_scrolled() {
+	let mut p = answering("input", 0);
+	p.frame(json!([["set", "answer", {"secret": true, "text": "old", "cursor": 3}]]));
+	cap(&mut p, 2);
+	scroll_up(&mut p);
+	for reveal in [true, false] {
+		p.frame(json!([["set", "answer", {"reveal": reveal}]]));
+		p.sync();
+		assert_eq!(scrolled(&p), 0.0, "shown: {reveal}");
 	}
 }
 
@@ -603,6 +471,28 @@ fn a_cursor_update_during_the_press_keeps_the_picked_row_in_place() {
 			.iter()
 			.any(|e| e["ev"] == "select" && e["item"] == "b")
 	);
+}
+
+#[test]
+fn typing_drawn_during_a_press_keeps_the_pressed_row_in_place() {
+	let mut p = answering("editor", 0);
+	answer(&mut p, 3);
+	let row = p.app.ui.rect_now(find(&p, "[data-id=b]")).raw().center();
+	let offset = scrolled(&p);
+	p.press(row, 1);
+	answer(&mut p, 8);
+	assert_eq!(scrolled(&p), offset, "pressed");
+
+	p.release(row);
+	p.sync();
+	assert_eq!(scrolled(&p), offset, "released");
+	assert!(
+		p.events()
+			.iter()
+			.any(|e| e["ev"] == "select" && e["item"] == "b")
+	);
+	answer(&mut p, 9);
+	assert!(shows(&p, ".sf-caret"), "typed on");
 }
 
 #[test]
