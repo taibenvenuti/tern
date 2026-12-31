@@ -564,14 +564,32 @@ pub(super) struct Tree<'a> {
 	/// While emitting: whether the subtree being written holds out-of-flow
 	/// boxes ([`BoxData::escapes`]).
 	pub escapes: bool,
+	/// While emitting: absolute boxes inside atomic boxes of an inline element
+	/// they are placed against, by the box holding that element's lines, which
+	/// places them in this order once its lines are written
+	/// ([`Tree::lines_holder`]).
+	unplaced:    stencil_hash::HashMap<NodeId, Vec<NodeId>>,
 	/// Block whose direct children land at uniform slot offsets, and its content
 	/// top.
 	rows:        Option<(NodeId, f32)>,
 }
 
+/// Where an out-of-flow box is placed ([`Tree::containing_block`]).
+struct ContainingBlock {
+	/// The box its layout is relative to: the containing block, or the box
+	/// holding the lines of an inline element that is.
+	parent: NodeId,
+	/// The containing block's padding-box size.
+	size:   gfx::Size,
+	/// That padding box's origin in `parent`'s border box.
+	origin: gfx::Vec2,
+	/// The containing block's axes.
+	axes:   engine::FlowAxes,
+}
+
 impl<'a> Tree<'a> {
 	fn new(doc: &'a mut Document) -> Self {
-		Self { doc, escapes: false, rows: None }
+		Self { doc, escapes: false, unplaced: stencil_hash::HashMap::default(), rows: None }
 	}
 
 	/// Unrounded layout of `id`.
@@ -779,12 +797,13 @@ impl<'a> Tree<'a> {
 	/// `inline-size`): in a contained axis its content-based size is that of
 	/// an empty box (its `contain-intrinsic-*` size, padding and border,
 	/// under its sizing properties), imposed as a known size so its contents
-	/// lay out inside it. The inline axis is contained where it would be
-	/// sized from content alone (a min-/max-content request); the block axis
-	/// whenever it is not imposed.
+	/// lay out inside it. An axis is contained whenever its size is not
+	/// imposed: a definite available inline size only caps a shrink-to-fit
+	/// width, which comes from the content all the same. Size containment has
+	/// no effect on tables.
 	fn size_contained(&self, n: NodeId, mut inputs: LayoutInput) -> LayoutInput {
 		let node = &self.doc.nodes[n];
-		if node.layout.data.kind == Kind::Skipped {
+		if matches!(node.layout.data.kind, Kind::Skipped | Kind::Table) {
 			return inputs;
 		}
 		let cs = &node.style.computed;
@@ -792,9 +811,7 @@ impl<'a> Tree<'a> {
 		let inline = block || cs.contains(K::InlineSize);
 		let axes = node.layout.data.style.flow;
 		let mut logical_known = axes.size(inputs.known_dimensions);
-		let inline = inline
-			&& logical_known.width.is_none()
-			&& !matches!(axes.size(inputs.available_space).width, AvailableSpace::Definite(_));
+		let inline = inline && logical_known.width.is_none();
 		let block = block && logical_known.height.is_none();
 		if !inline && !block {
 			return inputs;
@@ -803,18 +820,27 @@ impl<'a> Tree<'a> {
 		let style = node.layout.data.style.clone();
 		let viewport = self.doc.viewport;
 		let calcs = &self.doc.layout.calcs;
-		let empty = engine::leaf::layout(
-			LayoutInput { run_mode: RunMode::ComputeSize, ..inputs },
-			&style,
-			|c, basis| convert::resolve_calc(calcs.get(c), basis, viewport),
-			|known, _| Size {
-				width:  known.width.unwrap_or(natural.w),
-				height: known.height.unwrap_or(natural.h),
-			},
-		);
-		let empty = axes.size(empty.size);
+		let measure = |sizing_mode| {
+			let output = engine::leaf::layout(
+				LayoutInput { run_mode: RunMode::ComputeSize, sizing_mode, ..inputs },
+				&style,
+				|c, basis| convert::resolve_calc(calcs.get(c), basis, viewport),
+				|known, _| Size {
+					width:  known.width.unwrap_or(natural.w),
+					height: known.height.unwrap_or(natural.h),
+				},
+			);
+			axes.size(output.size)
+		};
+		let empty = measure(inputs.sizing_mode);
 		if inline {
-			logical_known.width = Some(empty.width);
+			// A content-size request leaves out min- and max-width, yet in a
+			// definite space the height it asks for is the one at the used width.
+			let width = match axes.size(inputs.available_space).width {
+				AvailableSpace::Definite(_) => measure(SizingMode::InherentSize).width,
+				_ => empty.width,
+			};
+			logical_known.width = Some(width);
 		}
 		if block {
 			logical_known.height = Some(empty.height);
@@ -1428,6 +1454,7 @@ impl<'a> Tree<'a> {
 		let node = &self.doc.nodes[n];
 		let field = node.input.field();
 		let mut masked = None;
+		let mut bold = Vec::new();
 		let (content, style) = if field.value.is_empty() && field.preedit.is_none() {
 			let placeholder = node
 				.attr(Atom::new("placeholder"))
@@ -1442,14 +1469,21 @@ impl<'a> Tree<'a> {
 			(placeholder, style)
 		} else {
 			let mut content = field.value.clone();
+			bold.extend_from_slice(field.bold());
 			if let Some(preedit) = &field.preedit {
 				let at = content.floor_char_boundary(field.caret);
 				content.insert_str(at, &preedit.text);
+				for end in bold.iter_mut().flat_map(|r| [&mut r.start, &mut r.end]) {
+					if *end >= at {
+						*end += preedit.text.len();
+					}
+				}
 			}
 			if self.doc.is_secret(n) {
 				let (mask, offsets) = crate::a11y::text::mask(&content);
 				content = mask;
 				masked = Some(offsets);
+				bold.clear();
 			}
 			// A trailing line break opens an empty last line for the caret; a
 			// space gives it a caret stop (offsets past the value are clamped).
@@ -1473,8 +1507,7 @@ impl<'a> Tree<'a> {
 		let direction = style::direction(self.doc, n);
 		style::set_direction(&mut para, &node.style.computed, direction, &content);
 		para.span_style.raise = style::text_baseline_shift(&node.style.computed, &mut self.doc.fonts);
-		let items =
-			[text::InlineItem::Text { text: content, style: style::text_style(&style), span: 0 }];
+		let (items, starts) = text::bold_items(content, style::text_style(&style), &bold);
 		let shaped = text::shape(&mut self.doc.fonts, &items, &para);
 		let mut paragraph = text::layout_shaped(&mut self.doc.fonts, &shaped, &items, wrap, &para);
 		let natural = paragraph.width;
@@ -1486,6 +1519,7 @@ impl<'a> Tree<'a> {
 			para.ellipsis = true;
 			paragraph = text::layout_shaped(&mut self.doc.fonts, &shaped, &items, Some(limit), &para);
 		}
+		paragraph.join_spans(&starts);
 		if let Some(offsets) = masked {
 			let (unit, last) = (crate::a11y::text::MASK.len_utf8(), offsets.len() - 1);
 			paragraph.map_offsets(0, |at| offsets[(at / unit).min(last)]);
@@ -1808,11 +1842,15 @@ impl<'a> Tree<'a> {
 				// current.
 				self.escapes = true;
 			} else {
-				let (cb, size, origin) = self.containing_block(c, root);
-				self.place_absolute(c, size, self.flow_axes(tid(cb)));
-				self.emit_box(c, Some(cb), origin);
+				match self.lines_holder(c) {
+					Some(holder) if holder != n => self.unplaced.entry(holder).or_default().push(c),
+					_ => self.place_out_of_flow(c, root),
+				}
 				self.escapes = true;
 			}
+		}
+		for c in self.unplaced.remove(&n).unwrap_or_default() {
+			self.place_out_of_flow(c, root);
 		}
 		// The children without boxes change only with `n`'s rebuild (a child
 		// list change, or a child or one past `display: contents`
@@ -1846,29 +1884,82 @@ impl<'a> Tree<'a> {
 			&& !self.doc.virtuals.contains_key(&c)
 	}
 
-	/// The containing block of out-of-flow box `c`: the box its layout is
-	/// relative to, its padding-box size and that padding box's origin in the
-	/// box's border box. The viewport (at `root`) for `position: fixed` and
-	/// for absolute boxes without a positioned ancestor, else the nearest
-	/// positioned or transformed ancestor, however deep.
-	fn containing_block(&self, c: NodeId, root: NodeId) -> (NodeId, gfx::Size, gfx::Vec2) {
-		let viewport = (root, self.doc.viewport, gfx::Vec2::ZERO);
+	/// Lays out and emits out-of-flow box `c` against its containing block.
+	fn place_out_of_flow(&mut self, c: NodeId, root: NodeId) {
+		let cb = self.containing_block(c, root);
+		self.place_absolute(c, cb.size, cb.axes);
+		self.emit_box(c, Some(cb.parent), cb.origin);
+	}
+
+	/// The nearest ancestor of out-of-flow box `c` that is its containing
+	/// block; `None` for the viewport.
+	fn containing_ancestor(&self, c: NodeId) -> Option<NodeId> {
 		if self.doc.nodes[c].layout.data.fixed {
-			return viewport;
+			return None;
 		}
-		let Some(a) = self
+		self
 			.doc
 			.ancestors(c)
 			.find(|&a| establishes_containing_block(self.doc, a))
-		else {
-			return viewport;
+	}
+
+	/// The box whose lines hold the inline element that is the containing
+	/// block of out-of-flow box `c`, if one is. While that box emits its
+	/// children its lines are out of the document, so a box deeper than its
+	/// own inline content (in an `inline-block` on those lines) waits for it.
+	fn lines_holder(&self, c: NodeId) -> Option<NodeId> {
+		let kind = |n: NodeId| self.doc.nodes[n].layout.data.kind;
+		let a = self
+			.containing_ancestor(c)
+			.filter(|&a| kind(a) == Kind::Inline)?;
+		self
+			.doc
+			.ancestors(a)
+			.find(|&n| !matches!(kind(n), Kind::Inline | Kind::Contents))
+	}
+
+	/// The containing block of out-of-flow box `c`: the viewport (at `root`)
+	/// for `position: fixed` and for absolute boxes without a positioned
+	/// ancestor, else the nearest positioned or transformed ancestor, however
+	/// deep. An inline element has no box: its padding box spans its fragments
+	/// ([`InlineLayout::containing_box`]), in the box holding its lines.
+	fn containing_block(&self, c: NodeId, root: NodeId) -> ContainingBlock {
+		let Some(a) = self.containing_ancestor(c) else {
+			return ContainingBlock {
+				parent: root,
+				size:   self.doc.viewport,
+				origin: gfx::Vec2::ZERO,
+				axes:   self.flow_axes(tid(root)),
+			};
 		};
+		if self.doc.nodes[a].layout.data.kind == Kind::Inline
+			&& let Some((holder, lines)) = super::inline_layout(self.doc, a)
+		{
+			let cs = &self.doc.nodes[a].style.computed;
+			let rtl = cs.is(P::Direction, K::Rtl);
+			if let Some(r) = lines.containing_box(a, rtl) {
+				let b = edges(cs, BORDER, 0.0);
+				return ContainingBlock {
+					parent: holder,
+					size:   gfx::Size::new(
+						(r.w - b.horizontal()).max(0.0),
+						(r.h - b.vertical()).max(0.0),
+					),
+					origin: gfx::Vec2::new(r.x + b.left, r.y + b.top),
+					axes:   engine::FlowAxes { rtl, ..self.flow_axes(tid(holder)) },
+				};
+			}
+		}
 		let l = &self.doc.nodes[a].layout.data.unrounded;
-		let size = gfx::Size::new(
-			l.size.width - l.border.left - l.border.right,
-			l.size.height - l.border.top - l.border.bottom,
-		);
-		(a, size, gfx::Vec2::new(l.border.left, l.border.top))
+		ContainingBlock {
+			parent: a,
+			size:   gfx::Size::new(
+				l.size.width - l.border.left - l.border.right,
+				l.size.height - l.border.top - l.border.bottom,
+			),
+			origin: gfx::Vec2::new(l.border.left, l.border.top),
+			axes:   self.flow_axes(tid(a)),
+		}
 	}
 
 	/// Block-end of block container `n`'s in-flow content from its border-box
@@ -2605,11 +2696,7 @@ fn classify(doc: &Document, n: NodeId) -> (Kind, bool, bool, bool) {
 			_ => Kind::Block,
 		},
 	};
-	// Containment applies to boxes that lay out content of their own, not
-	// to inline elements, `display: contents` or table parts.
-	let kind = if matches!(kind, Kind::Block | Kind::Flex | Kind::Grid | Kind::Table)
-		&& crate::visibility::skips(node)
-	{
+	let kind = if crate::visibility::skips(node) {
 		Kind::Skipped
 	} else {
 		kind
@@ -2715,30 +2802,43 @@ fn flatten(doc: &Document, n: NodeId, visit: &mut impl FnMut(NodeId)) {
 }
 
 /// Collects positioned descendants of inline element `n` (they are laid out
-/// by the IFC owner).
+/// by the IFC owner): into `absolute` those the owner may itself contain, into
+/// `after` those placed once its lines are, `position: fixed` or with an
+/// inline element for their containing block (`held`: one around `n` is).
 fn positioned_in_inline(
 	doc: &Document,
 	n: NodeId,
+	held: bool,
 	absolute: &mut Vec<NodeId>,
-	fixed: &mut Vec<NodeId>,
+	after: &mut Vec<NodeId>,
 ) {
-	for &c in &doc.nodes[n].children {
+	let node = &doc.nodes[n];
+	let held =
+		held || (node.layout.data.kind == Kind::Inline && establishes_containing_block(doc, n));
+	for &c in &node.children {
 		let d = &doc.nodes[c].layout.data;
-		if d.fixed {
-			fixed.push(c);
+		if d.fixed || (d.absolute && held) {
+			after.push(c);
 		} else if d.absolute {
 			absolute.push(c);
 		} else if matches!(d.kind, Kind::Inline | Kind::Contents) {
-			positioned_in_inline(doc, c, absolute, fixed);
+			positioned_in_inline(doc, c, held, absolute, after);
 		}
 	}
 }
 
 /// Whether `n` is the containing block of its absolutely positioned
 /// descendants: positioned, transformed, or under `contain: layout` or
-/// `paint`.
+/// `paint` (the last three do not apply to inline elements, and none does to
+/// `display: contents`, which has no box).
 fn establishes_containing_block(doc: &Document, n: NodeId) -> bool {
-	let cs = &doc.nodes[n].style.computed;
+	let node = &doc.nodes[n];
+	let cs = &node.style.computed;
+	match node.layout.data.kind {
+		Kind::Contents => return false,
+		Kind::Inline => return !cs.is(P::Position, K::Static),
+		_ => {},
+	}
 	!cs.is(P::Position, K::Static)
 		|| matches!(cs.get(P::Transform), Value::Transforms(list) if !list.is_empty())
 		|| cs.contains(K::Layout)
@@ -2842,7 +2942,7 @@ fn build_children(doc: &mut Document, n: NodeId, pass: u64) {
 					_ if d.absolute => absolute.push(c),
 					Kind::Text | Kind::Inline => {
 						if d.kind == Kind::Inline {
-							positioned_in_inline(doc, c, &mut absolute, &mut out_of_flow);
+							positioned_in_inline(doc, c, false, &mut absolute, &mut out_of_flow);
 						}
 						run.push(c);
 					},
@@ -3811,7 +3911,9 @@ pub(crate) fn place_layer_anchors(doc: &mut Document) {
 			| AnchorSizing::Within(_)
 			| AnchorSizing::EndAt(_) => None,
 			AnchorSizing::Joined { .. } => Some(Overflow::Flip),
-			AnchorSizing::Fixed(overflow) | AnchorSizing::Centered(overflow) => Some(overflow),
+			AnchorSizing::Fixed(overflow)
+			| AnchorSizing::Centered(overflow)
+			| AnchorSizing::ViewportFit(overflow) => Some(overflow),
 			AnchorSizing::Menu { min_room } if fit.is_some_and(|p| p.max_h < min_room) => {
 				Some(Overflow::Prefer)
 			},
@@ -3854,10 +3956,16 @@ pub(crate) fn place_layer_anchors(doc: &mut Document) {
 				height < natural,
 			)
 		} else if let Some(overflow) = fixed {
+			let height = if matches!(sizing, AnchorSizing::ViewportFit(_)) {
+				natural.min((bounds.h - 2.0 * spec.margin).max(0.0))
+			} else {
+				natural
+			};
+			let size = gfx::Size { h: height, ..size };
 			(
 				place_fixed(aligned, size, bounds, spec.gap, spec.margin, spec.prefer, overflow),
-				natural,
-				false,
+				height,
+				height < natural,
 			)
 		} else {
 			let fit = fit.expect("a fit policy computed its space");

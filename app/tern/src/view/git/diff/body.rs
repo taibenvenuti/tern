@@ -260,8 +260,16 @@ enum NoteKind {
 
 #[derive(Debug)]
 struct NoteHeading {
-	title: Option<String>,
-	lines: String,
+	title:    Option<String>,
+	lines:    String,
+	outdated: bool,
+}
+
+/// A borrowed contribution and the lines it now covers (`None` if outdated).
+struct PluginNote<'a> {
+	owner: &'a Arc<str>,
+	note:  &'a Note,
+	now:   Option<(u32, u32)>,
 }
 
 impl NoteKind {
@@ -297,6 +305,11 @@ impl Body {
 	/// Visual rows.
 	pub const fn layout(&self) -> &Layout {
 		&self.rows.layout
+	}
+
+	/// Whether every unchanged line shows ([`Rows::unfolded`]).
+	pub(super) fn unfolded(&self) -> Option<bool> {
+		self.rows.unfolded()
 	}
 
 	/// The diff shown.
@@ -1074,9 +1087,14 @@ fn rebuild(
 			.pane(id)
 			.map(|pane| pane.git_annotations.clone())
 	});
-	let plugins: Vec<_> = match (show, &snapshot) {
+	let mut plugins: Vec<_> = match (show, &snapshot) {
 		(Show::Diff(doc), Some(store)) => store
 			.notes(&doc.request.path, annotation_scope(app, id, doc))
+			.map(|(owner, note)| PluginNote {
+				owner,
+				note,
+				now: Some((note.from.unwrap_or(note.line), note.line)),
+			})
 			.collect(),
 		_ => Vec::new(),
 	};
@@ -1156,7 +1174,7 @@ fn rebuild(
 			.zip(session.reviews.get(&view.root))
 			.into_iter()
 			.flat_map(|(source, notes)| notes.on(source, &doc.request.path));
-		place_notes(b, doc, comments, &plugins, width);
+		place_notes(b, doc, comments, &mut plugins, width);
 	}
 	let cursor_note = cursor_note.and_then(|(key, line)| {
 		let at = b.notes.iter().position(|n| n.kind.key() == key)?;
@@ -1232,19 +1250,21 @@ const fn wrap_width(size: Size) -> u32 {
 /// ([`Target::locate`]; a folded gap holding it, when hidden), its text
 /// wrapped to the available width.
 ///
-/// `plugins`' notes (each with its plugin) go after them, under exactly the
-/// line they name; one whose line does not show is left out.
+/// Plugin notes go after them, under the named line or the nearest match
+/// for a quote. Folded lines stay hidden until revealed.
 fn place_notes<'a>(
 	b: &mut Body,
 	doc: &DiffDoc,
 	comments: impl Iterator<Item = &'a Comment>,
-	plugins: &[(&Arc<str>, &Note)],
+	plugins: &mut [PluginNote<'_>],
 	width: u32,
 ) {
 	let cols = note_cols(b, width, b.rows.split);
 	let mut inserts = Vec::new();
 	let mut comments = comments.filter(|c| c.lines.is_some()).peekable();
-	let known = if comments.peek().is_some() {
+	let known = if b.rows.sides.is_none()
+		&& (comments.peek().is_some() || plugins.iter().any(|p| p.note.quote.is_some()))
+	{
 		model::known_lines(doc)
 	} else {
 		<[BTreeMap<_, _>; 2]>::default()
@@ -1267,18 +1287,37 @@ fn place_notes<'a>(
 			text,
 		});
 	}
-	let anchors =
-		model::note_anchors(doc, &b.rows.layout, plugins.iter().map(|(_, n)| (n.side, n.line)));
-	for &(owner, n) in plugins {
+	let anchors = model::note_anchors(
+		doc,
+		&b.rows.layout,
+		plugins.iter_mut().map(|p| {
+			let n = p.note;
+			if let Some(quote) = &n.quote {
+				p.now = Target::locate_quote(n.from.unwrap_or(n.line), n.line, |no| {
+					let line = side_text(b.rows.sides.as_ref(), &known, n.side, no);
+					// With a whole side, a missing line is past EOF, not unknown.
+					line
+						.map(|s| s == quote)
+						.or_else(|| b.rows.sides.as_ref().map(|_| false))
+				});
+			}
+			(n.side, p.now.map_or(n.line, |(_, end)| end))
+		}),
+	);
+	for &mut PluginNote { owner, note: n, now } in plugins {
+		let (start, end) = now.unwrap_or_else(|| (n.from.unwrap_or(n.line), n.line));
 		let side = usize::from(n.side == reviews::Side::New);
-		let Some(&Some(after)) = anchors[side].get(&n.line) else {
-			continue;
+		let after = match anchors[side][&end] {
+			Some(after) => after,
+			None if now.is_none() => model::row_of(doc, &b.rows.layout, n.side, end),
+			None => continue,
 		};
 		// The leading glyph and its gap take three cells.
 		let text = model::wrap_note(&n.text, cols - 3);
-		let heading = (n.from.is_some() || n.title.is_some()).then(|| NoteHeading {
-			title: n.title.clone(),
-			lines: Target::lines_label(n.from.unwrap_or(n.line), n.line),
+		let heading = (n.from.is_some() || n.title.is_some() || now.is_none()).then(|| NoteHeading {
+			title:    n.title.clone(),
+			lines:    Target::lines_label(start, end),
+			outdated: now.is_none(),
 		});
 		let rows = u32::try_from(text.len() + usize::from(heading.is_some())).unwrap_or(u32::MAX);
 		inserts.push(layout::Insert { after, note: b.notes.len(), rows });
@@ -1807,6 +1846,10 @@ fn plugin_note_row(
 				label.push_str(", ");
 			}
 			label.push_str(&heading.lines);
+			if heading.outdated {
+				label.push_str(", ");
+				label.push_str(&tr!("git.diff_body.outdated"));
+			}
 		}
 		for row in &note.text {
 			if !label.is_empty() {
@@ -1820,6 +1863,7 @@ fn plugin_note_row(
 		Tone::Info => Icon::Message,
 		Tone::Warning => Icon::Warn,
 		Tone::Error => Icon::XCircle,
+		Tone::Success => Icon::Check,
 	};
 	ui!(patch ui, node =>
 		<div>
@@ -1827,6 +1871,7 @@ fn plugin_note_row(
 			if line == 0 {
 				<button class="kd-ap-text" type="button" aria-label={label}
 					class:warn={*tone == Tone::Warning} class:bad={*tone == Tone::Error}
+					class:ok={*tone == Tone::Success}
 					on:click={click}>
 					<i:{icon} aria-hidden="true"/>
 					if let Some(heading) = heading {
@@ -1834,6 +1879,9 @@ fn plugin_note_row(
 							<span class="kd-ap-title">{title}</span>
 						}
 						<span class="kd-ap-lines">{&heading.lines}</span>
+						if heading.outdated {
+							<span class="kd-no">{tr!("git.diff_body.outdated")}</span>
+						}
 					} else {
 						<span>{row}</span>
 					}
@@ -2218,15 +2266,85 @@ fn apply_hunk(app: &mut Tern, id: u64, revision: u64, header: usize, action: Row
 
 #[cfg(all(test, desktop))]
 mod tests {
-	use std::{fmt::Write, fs, time::Instant};
+	use std::{fmt::Write, fs, path::Path, time::Instant};
 
 	use stencil_git::{fixture, repos::Place};
+	use stencil_kit::rail;
 
 	use super::*;
 	use crate::{
 		session::{Session, git::annotations::Set},
 		settings::Settings,
 	};
+
+	/// The working-tree review of `root`, polled until its first file's diff
+	/// is `ready`.
+	fn reviewing(root: &Path, ready: impl Fn(&Body) -> bool) -> (Tern, u64) {
+		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
+		let mut app = Tern::new(Session::new(settings, root.to_owned(), true));
+		app.session.set_wake(Wake::Noop);
+		app.ui.set_viewport(1000.0, 620.0, 1.0);
+		let id = app.session.review_git(Place::local(root.to_owned()), None);
+		let start = Instant::now();
+		loop {
+			app.poll();
+			app.render();
+			app.ui.update(0.0);
+			if surface(&app, id).is_some_and(|d| ready(&d.body)) {
+				return (app, id);
+			}
+			assert!(start.elapsed() < Duration::from_secs(10), "diff did not load");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+	}
+
+	#[test]
+	fn the_header_toggle_opens_the_whole_file_and_marks_its_changes() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = fixture::repo(dir.path()).unwrap();
+		let (mut app, id) = reviewing(&root, |b| b.unfolded().is_some());
+		let bar = surface(&app, id).unwrap().n.bar.unwrap().bar();
+		let toggle = |app: &Tern| app.ui.query_all(".kd-ctx").unwrap()[0];
+		let pressed = |app: &Tern| app.ui.attr(toggle(app), "aria-pressed") == Some(&"true".into());
+		let marks = |app: &Tern| rail::geometry(&app.ui, bar).map_or(0, |g| g.marks.len());
+		let joined = |app: &Tern| app.ui.query_all(".kd-r.hk.joined").unwrap().len();
+		let press = |app: &mut Tern| {
+			let button = toggle(app);
+			assert!(app.ui.click(button));
+			app.drain_deferred();
+			app.ui.update(0.0);
+		};
+		assert_eq!((pressed(&app), marks(&app), joined(&app)), (false, 0, 0));
+
+		press(&mut app);
+		assert!(pressed(&app));
+		assert!(joined(&app) > 0, "headers recede");
+		let bands = marks(&app);
+		assert!(bands > 0, "changes are marked");
+
+		// Find hits follow the bands; a press on either goes where it points.
+		git::with_repo(&mut app, id, |repo, _| repo.set_diff_search(Some("lane")));
+		app.render();
+		let hits = marks(&app) - bands;
+		assert!(hits > 1);
+		minimap::jump(&mut app, id, bands - 1);
+		let last = surface(&app, id)
+			.unwrap()
+			.body
+			.doc_ref()
+			.unwrap()
+			.hunks
+			.len()
+			- 1;
+		assert!(last > 0);
+		assert_eq!(super::super::open(&app, id).unwrap().hunk, last);
+		minimap::jump(&mut app, id, bands + hits - 1);
+		let search = super::super::open(&app, id).unwrap().search.as_ref();
+		assert_eq!(search.unwrap().cur, hits - 1);
+
+		press(&mut app);
+		assert_eq!((pressed(&app), marks(&app), joined(&app)), (false, hits, 0));
+	}
 
 	#[test]
 	fn plugin_notes_keep_code_in_place_and_retarget_an_in_flight_scroll() {
@@ -2238,23 +2356,7 @@ mod tests {
 			writeln!(text, "// Replacement {i}").unwrap();
 		}
 		fs::write(root.join(path), text).unwrap();
-		let settings = Settings { shell: String::from("/bin/sh"), ..Settings::default() };
-		let mut app = Tern::new(Session::new(settings, root.clone(), true));
-		app.session.set_wake(Wake::Noop);
-		app.ui.set_viewport(1000.0, 620.0, 1.0);
-		let id = app.session.review_git(Place::local(root), None);
-
-		let start = Instant::now();
-		loop {
-			app.poll();
-			app.render();
-			app.ui.update(0.0);
-			if surface(&app, id).is_some_and(|d| d.body.rows.layout.len() > 200) {
-				break;
-			}
-			assert!(start.elapsed() < Duration::from_secs(10), "diff did not load");
-			std::thread::sleep(Duration::from_millis(5));
-		}
+		let (mut app, id) = reviewing(&root, |b| b.rows.layout.len() > 200);
 
 		let diff = surface(&app, id).unwrap();
 		let (scroll, rows) = (diff.n.scroll, &diff.body.rows);
@@ -2273,6 +2375,7 @@ mod tests {
 			side: reviews::Side::New,
 			line,
 			from: None,
+			quote: None,
 			title: None,
 			text: String::from("Check this change."),
 			tone: Tone::Info,

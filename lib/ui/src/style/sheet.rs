@@ -7,12 +7,13 @@ use std::{
 	rc::Rc,
 };
 
+use smallvec::SmallVec;
 use stencil_hash::HashMap;
 
 use super::{
 	Longhands, Styles,
 	cascade::WORDS,
-	conditions::{ActiveScopes, Conditions, Context, Contexts, Groups, ScopeMask},
+	conditions::{ActiveScopes, Conditions, Context, Contexts, Groups, ScopeMask, host_attribute},
 	has_longhand,
 	matching::{
 		AncestorFilter, Bloom, BloomValues, BucketKey, CompiledSelector, Filing, with_attribute_text,
@@ -257,40 +258,40 @@ pub(super) const fn above_hints(rank: u32) -> bool {
 #[derive(Debug)]
 pub(super) struct Rule {
 	/// Compiled selector list.
-	pub selectors: Box<[CompiledSelector]>,
+	pub selectors:  Box<[CompiledSelector]>,
 	/// The selector list as parsed (nested rules' `&` resolved), parallel to
 	/// `selectors`: what [`Document::cascade`] shows.
-	pub source:    css::CssList<css::Selector>,
+	pub source:     css::CssList<css::Selector>,
 	/// Materialized at registration for runtime CSS, on demand for compiled
 	/// sheets.
-	parsed:        OnceCell<Parsed>,
+	parsed:         OnceCell<Parsed>,
 	/// Immutable declarations, shared until this rule first matches.
-	compiled:      Option<&'static [Declaration]>,
+	compiled:       Option<&'static [Declaration]>,
 	/// What its declarations declare is in [`Styles`] ([`note`]): from
 	/// registration, or a compiled sheet's rule's first match.
-	noted:         Cell<bool>,
+	noted:          Cell<bool>,
 	/// Enclosing `@media` condition.
-	pub media:     Option<MediaQuery>,
-	pub starting:  bool,
+	pub media:      Option<MediaQuery>,
+	pub starting:   bool,
 	/// From a scoped sheet ([`Document::replace_scoped_sheet`]): what its
 	/// `var()` declarations resolve to, and what its custom properties give
 	/// other rules', is checked again ([`confinement_allows`]).
-	pub confined:  bool,
-	conditions:    Option<Rc<Conditions>>,
+	pub confined:   bool,
+	pub conditions: Option<Rc<Conditions>>,
 	/// Origin.
-	pub origin:    SheetOrigin,
+	pub origin:     SheetOrigin,
 	/// Its cascade layer: an index into its sheet's
 	/// [`SheetRecord::layers`] (`None`: unlayered).
-	pub layer:     Option<u32>,
+	pub layer:      Option<u32>,
 	/// Cascade rank: origin, then layer position ([`SheetOrigin::rank`]);
 	/// [`order_layers`] updates it when layers come or go.
-	pub rank:      Cell<u32>,
+	pub rank:       Cell<u32>,
 	/// The sheet's cascade slot ([`SheetRecord::slot`]).
-	pub sheet:     u32,
+	pub sheet:      u32,
 	/// Source line within the sheet.
-	pub line:      u32,
+	pub line:       u32,
 	/// Column tie-break.
-	pub column:    u32,
+	pub column:     u32,
 }
 
 /// A rule's parsed declarations.
@@ -521,35 +522,38 @@ struct Entry {
 	/// The selector's ancestor features, kept here so the entries an
 	/// element's ancestors rule out are skipped without reading the rule.
 	filter:   AncestorFilter,
-	/// Required `@scope` / component scopes, pruned in O(1) before reading
-	/// `rule`.
-	scopes:   ScopeMask,
 	/// The rule.
 	rule:     Rc<Rule>,
-	/// Selector index within the rule.
-	selector: u16,
+	/// Index into both selector lists. Nested rules can expand past 64K;
+	/// `u32` still fits alongside `state` and `test` in one 64-bit word.
+	selector: u32,
 	/// Required state of the subject.
 	state:    ElementState,
 	test:     SubjectTest,
 }
 
 impl Entry {
+	fn selector(&self) -> &CompiledSelector {
+		&self.rule.selectors[self.selector as usize]
+	}
+
 	/// The resize walk passes no media environment: entering and leaving rules
 	/// both invalidate their subjects.
+	///
+	/// Scope eligibility is checked per [`Bucket`] group before calling this.
 	#[inline]
+	#[expect(clippy::too_many_arguments, reason = "hot path avoids re-indexing doc.nodes[node]")]
 	fn proximity(
 		&self,
 		doc: &Document,
 		node: NodeId,
+		state: ElementState,
 		bloom: &Bloom,
 		active: &ActiveScopes,
 		contexts: &mut Contexts<'_>,
 		env: Option<&css::MediaEnv>,
 	) -> Option<u32> {
-		if !doc.nodes[node].element_state.contains(self.state)
-			|| !active.contains(self.scopes)
-			|| !self.filter.admits(bloom)
-		{
+		if !state.contains(self.state) || !self.filter.admits(bloom) {
 			return None;
 		}
 		if let Some(env) = env
@@ -558,7 +562,7 @@ impl Entry {
 		{
 			return None;
 		}
-		let selector = &self.rule.selectors[usize::from(self.selector)];
+		let selector = self.selector();
 		self
 			.rule
 			.match_selector(doc, node, selector, self.test, |group| {
@@ -569,7 +573,7 @@ impl Entry {
 
 /// The registration boundary follows a slot across editor replacement and
 /// disk reload. Program sheets are untrusted; their transform must run again.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Binding {
 	Document,
 	Component(&'static str, &'static str),
@@ -623,6 +627,9 @@ pub(super) struct SheetRecord {
 	/// compiled sheet's is the binary's own.
 	pub source:    Cow<'static, str>,
 	binding:       Binding,
+	/// Whether parsing produced zero errors (enables no-op skip on repeat
+	/// [`Document::replace_sheet`] / [`Document::replace_scoped_sheet`]).
+	clean:         bool,
 	/// The rules it registered.
 	pub rules:     Vec<Rc<Rule>>,
 	/// `@keyframes` defined here, including definitions shadowed by a later
@@ -676,31 +683,92 @@ pub struct Reload<E> {
 /// Selectors filed under one key. Pending-style probes repeatedly ask the
 /// same longhand of the same few buckets (e.g. text effects on plain rows).
 /// Remember just that answer; filing a rule never needs to construct its body.
+///
+/// Scoped entries are grouped by their [`ScopeMask`] behind `scoped_union` so
+/// elements outside those scopes skip them in O(1) without per-entry checks.
 #[derive(Debug, Default)]
 struct Bucket {
-	entries:       Vec<Entry>,
+	unscoped:      Vec<Entry>,
+	scoped:        Vec<(ScopeMask, Vec<Entry>)>,
+	scoped_union:  ScopeMask,
 	last_property: Cell<Option<(Property, bool)>>,
 }
 
 impl Bucket {
-	fn push(&mut self, entry: Entry) {
+	fn push(&mut self, scopes: ScopeMask, entry: Entry) {
 		self.last_property.set(None);
-		self.entries.push(entry);
+		if scopes.is_empty() {
+			self.unscoped.push(entry);
+		} else {
+			self.scoped_union = self.scoped_union.union(scopes);
+			if let Some((_, entries)) = self.scoped.iter_mut().find(|(m, _)| *m == scopes) {
+				entries.push(entry);
+			} else {
+				self.scoped.push((scopes, vec![entry]));
+			}
+		}
 	}
 
 	/// Returns whether any entries were removed.
 	fn retain(&mut self, keep: &mut impl FnMut(&Entry) -> bool) -> bool {
-		let before = self.entries.len();
-		self.entries.retain(keep);
-		let removed = self.entries.len() != before;
+		let before = self.unscoped.len();
+		self.unscoped.retain(&mut *keep);
+		let mut removed = self.unscoped.len() != before;
+		if !self.scoped.is_empty() {
+			let mut scoped_removed = false;
+			for (_, entries) in &mut self.scoped {
+				let before = entries.len();
+				entries.retain(&mut *keep);
+				scoped_removed |= entries.len() != before;
+			}
+			if scoped_removed {
+				self.scoped.retain(|(_, entries)| !entries.is_empty());
+				self.scoped_union = self
+					.scoped
+					.iter()
+					.fold(ScopeMask::EMPTY, |acc, &(mask, _)| acc.union(mask));
+				removed = true;
+			}
+		}
 		if removed {
 			self.last_property.set(None);
 		}
 		removed
 	}
 
-	fn is_empty(&self) -> bool {
-		self.entries.is_empty()
+	const fn is_empty(&self) -> bool {
+		self.unscoped.is_empty() && self.scoped.is_empty()
+	}
+
+	#[inline]
+	fn each_matching(&self, active: &ActiveScopes, mut visit: impl FnMut(&Entry)) {
+		for entry in &self.unscoped {
+			visit(entry);
+		}
+		if active.overlaps(self.scoped_union) {
+			for (mask, entries) in &self.scoped {
+				if active.contains(*mask) {
+					for entry in entries {
+						visit(entry);
+					}
+				}
+			}
+		}
+	}
+
+	#[inline]
+	fn any_matching(&self, active: &ActiveScopes, mut test: impl FnMut(&Entry) -> bool) -> bool {
+		if self.unscoped.iter().any(&mut test) {
+			return true;
+		}
+		if active.overlaps(self.scoped_union) {
+			for (mask, entries) in &self.scoped {
+				if active.contains(*mask) && entries.iter().any(&mut test) {
+					return true;
+				}
+			}
+		}
+		false
 	}
 
 	fn may_declare(&self, property: Property) -> bool {
@@ -709,12 +777,16 @@ impl Bucket {
 		{
 			return found;
 		}
-		let found = self.entries.iter().any(|entry| {
-			entry.rule.selectors[usize::from(entry.selector)]
-				.pseudo_element
-				.is_none()
+		let declares = |entry: &Entry| {
+			entry.selector().pseudo_element.is_none()
 				&& has_longhand(&entry.rule.parsed().properties, property)
-		});
+		};
+		let found = self.unscoped.iter().any(declares)
+			|| self
+				.scoped
+				.iter()
+				.flat_map(|(_, entries)| entries)
+				.any(declares);
 		self.last_property.set(Some((property, found)));
 		found
 	}
@@ -738,21 +810,21 @@ struct Buckets {
 }
 
 impl Buckets {
-	/// Files `entry` under `key`.
-	fn file(&mut self, key: BucketKey, entry: Entry) {
+	/// Files `entry` under `key` with required scope mask `scopes`.
+	fn file(&mut self, key: BucketKey, scopes: ScopeMask, entry: Entry) {
 		match key {
-			BucketKey::Root => self.root.push(entry),
-			BucketKey::Id(id) => self.ids.entry(id).or_default().push(entry),
-			BucketKey::Class(class) => self.classes.entry(class).or_default().push(entry),
-			BucketKey::Tag(tag) => self.tags.entry(tag).or_default().push(entry),
+			BucketKey::Root => self.root.push(scopes, entry),
+			BucketKey::Id(id) => self.ids.entry(id).or_default().push(scopes, entry),
+			BucketKey::Class(class) => self.classes.entry(class).or_default().push(scopes, entry),
+			BucketKey::Tag(tag) => self.tags.entry(tag).or_default().push(scopes, entry),
 			BucketKey::Value(name, value) => self
 				.values
 				.entry(name)
 				.or_default()
 				.entry(value)
 				.or_default()
-				.push(entry),
-			BucketKey::Attr(name) => self.attrs.entry(name).or_default().push(entry),
+				.push(scopes, entry),
+			BucketKey::Attr(name) => self.attrs.entry(name).or_default().push(scopes, entry),
 		}
 	}
 
@@ -851,9 +923,8 @@ struct SelectorIndex {
 
 impl SelectorIndex {
 	fn add(&mut self, rule: &Rc<Rule>, values: &mut BloomValues) {
-		for (i, selector) in rule.selectors.iter().enumerate() {
+		for (i, selector) in (0..=u32::MAX).zip(rule.selectors.iter()) {
 			if !selector.never_matches() {
-				let i = u16::try_from(i).expect("fewer than 65536 selectors in a rule");
 				self.insert(rule, i, values);
 			}
 		}
@@ -868,8 +939,8 @@ impl SelectorIndex {
 	}
 
 	/// Files one selector of `rule` where [`CompiledSelector::filing`] says.
-	fn insert(&mut self, rule: &Rc<Rule>, selector: u16, values: &mut BloomValues) {
-		let compiled = &rule.selectors[usize::from(selector)];
+	fn insert(&mut self, rule: &Rc<Rule>, selector: u32, values: &mut BloomValues) {
+		let compiled = &rule.selectors[selector as usize];
 		let filter = compiled.ancestor_filter(values);
 		let roots = rule
 			.conditions
@@ -880,17 +951,18 @@ impl SelectorIndex {
 			.conditions
 			.as_ref()
 			.map_or((ScopeMask::EMPTY, false), |group| {
-				(group.mask, group.contextual(&rule.source[usize::from(selector)]))
+				(group.mask, group.contextual(&rule.source[selector as usize]))
 			});
 		let test = SubjectTest::new(proven, proven && compiled.is_single(), contextual);
-		let entry =
-			|| Entry { filter: filter.clone(), scopes, rule: Rc::clone(rule), selector, state, test };
+		let entry = || Entry { filter: filter.clone(), rule: Rc::clone(rule), selector, state, test };
 		match filing {
-			Filing::Subject(keys) => keys.into_iter().for_each(|key| self.own.file(key, entry())),
+			Filing::Subject(keys) => keys
+				.into_iter()
+				.for_each(|key| self.own.file(key, scopes, entry())),
 			Filing::Parent(keys) => keys
 				.into_iter()
-				.for_each(|key| self.parent.file(key, entry())),
-			Filing::Universal => self.universal.push(entry()),
+				.for_each(|key| self.parent.file(key, scopes, entry())),
+			Filing::Universal => self.universal.push(scopes, entry()),
 		}
 	}
 }
@@ -988,15 +1060,17 @@ pub(super) fn media_changes(
 		}
 		if subject {
 			// Pseudo-element selectors also invalidate the host.
+			let state = n.element_state;
 			let mut contexts = Contexts::default();
 			let mut found = false;
 			selectors.each(doc, node, |bucket| {
-				found = found
-					|| bucket.entries.iter().any(|entry| {
+				if !found {
+					found = bucket.any_matching(&active, |entry| {
 						entry
-							.proximity(doc, node, &bloom, &active, &mut contexts, None)
+							.proximity(doc, node, state, &bloom, &active, &mut contexts, None)
 							.is_some()
 					});
+				}
 			});
 			if found {
 				changed.push(node);
@@ -1020,6 +1094,7 @@ pub(super) fn load_user_agent(styles: &mut Styles) {
 		None,
 		UA.file(),
 		Binding::Document,
+		true,
 	);
 }
 
@@ -1057,6 +1132,7 @@ pub(super) fn note(styles: &Styles, rule: &Rule) {
 
 /// Registers the tree in cascade slot `slot` (`None`: after every sheet
 /// so far). Static buffers stay shared; runtime buffers move into the index.
+#[expect(clippy::too_many_arguments, reason = "sheet registration fields")]
 fn add_parsed(
 	styles: &mut Styles,
 	name: &str,
@@ -1066,6 +1142,7 @@ fn add_parsed(
 	slot: Option<u32>,
 	file: Option<PathBuf>,
 	binding: Binding,
+	clean: bool,
 ) {
 	let slot = slot.unwrap_or_else(|| {
 		styles.sheet_count += 1;
@@ -1082,6 +1159,7 @@ fn add_parsed(
 		file,
 		slot,
 		binding,
+		clean,
 		origin,
 		layers: sheet.layers,
 		source,
@@ -1450,7 +1528,18 @@ impl Document {
 	pub fn add_sheet(&mut self, name: &str, src: &str) -> Vec<css::ParseError> {
 		let (sheet, errors) = css::parse_stylesheet(src, name);
 		let (source, origin) = (src.to_owned().into(), SheetOrigin::Author);
-		add_parsed(&mut self.styles, name, source, sheet, origin, None, None, Binding::Document);
+		let clean = errors.is_empty();
+		add_parsed(
+			&mut self.styles,
+			name,
+			source,
+			sheet,
+			origin,
+			None,
+			None,
+			Binding::Document,
+			clean,
+		);
 		self.style_dirty();
 		errors
 	}
@@ -1551,27 +1640,37 @@ impl Document {
 		let &Sheet { name, css, .. } = sheet;
 		let (origin, file) = (SheetOrigin::Author, sheet.file());
 		let binding = component.map_or(Binding::Document, |host| Binding::Component(host, name));
-		let errors = if let (Some(read), Some(path)) = (&self.styles.sheet_reader, &file)
+		let (source, parsed, errors) = if let (Some(read), Some(path)) =
+			(&self.styles.sheet_reader, &file)
 			&& let Some(source) = read(path)
 			&& source != css
 		{
 			let (parsed, errors) = binding.parse(name, &source);
-			add_parsed(&mut self.styles, name, source.into(), parsed, origin, None, file, binding);
-			errors
+			(Cow::Owned(source), parsed, errors)
 		} else {
-			add_parsed(
-				&mut self.styles,
-				name,
-				css.into(),
-				sheet.compiled.clone(),
-				origin,
-				None,
-				file,
-				binding,
-			);
-			Vec::new()
+			(Cow::Borrowed(css), sheet.compiled.clone(), Vec::new())
 		};
-		self.style_dirty();
+		let layered = !parsed.layers.is_empty();
+		let clean = errors.is_empty();
+		let places = (self.styles.uses_position, self.styles.uses_siblings);
+		add_parsed(&mut self.styles, name, source, parsed, origin, None, file, binding, clean);
+		// Layers first declared by the last sheet leave the order of the others'
+		// as it was; an SVG `<style>` stays behind a new sheet. The first
+		// selector to test an element's place needs every element's recorded.
+		let last = self
+			.styles
+			.sheets
+			.last()
+			.is_some_and(|s| s.component_key() == component.map(|host| (host, name)));
+		match component {
+			Some(host)
+				if (last || !layered)
+					&& places == (self.styles.uses_position, self.styles.uses_siblings) =>
+			{
+				self.style_dirty_hosts(host);
+			},
+			_ => self.style_dirty(),
+		}
 		errors
 	}
 
@@ -1653,6 +1752,7 @@ impl Document {
 			let (sheet, errors) = old.binding.parse(&name, &src);
 			let slot = Some(old.slot);
 			let (origin, old_file) = (old.origin, old.file);
+			let clean = errors.is_empty();
 			add_parsed(
 				&mut self.styles,
 				&name,
@@ -1662,6 +1762,7 @@ impl Document {
 				slot,
 				old_file,
 				old.binding,
+				clean,
 			);
 			reloads.push(Reload { name, file, outcome: Ok(errors) });
 		}
@@ -1726,6 +1827,7 @@ impl Document {
 				}
 				let old = self.styles.remove_sheet_at(at);
 				let (parsed, issues) = old.binding.parse(name, source);
+				let clean = issues.is_empty();
 				for issue in issues {
 					if !errors.contains(&issue) {
 						errors.push(issue);
@@ -1740,21 +1842,75 @@ impl Document {
 					Some(old.slot),
 					file.clone().or(old.file),
 					old.binding,
+					clean,
 				);
 			}
 			self.style_dirty();
 			return errors;
 		}
-		let old = self.styles.sheets.iter().find(|s| &*s.name == name);
-		let slot = old.map(|s| s.slot);
+		let old_index = self.styles.sheets.iter().position(|s| &*s.name == name);
+		let duplicate = old_index.is_some_and(|first| {
+			self.styles.sheets[first + 1..]
+				.iter()
+				.any(|s| &*s.name == name)
+		});
 		let binding = binding
-			.or_else(|| old.map(|s| s.binding.clone()))
+			.or_else(|| old_index.map(|i| self.styles.sheets[i].binding.clone()))
 			.unwrap_or(Binding::Document);
+		if !duplicate && let Some(i) = old_index {
+			let existing = &mut self.styles.sheets[i];
+			if existing.clean
+				&& existing.origin == origin
+				&& existing.binding == binding
+				&& &*existing.source == source
+			{
+				if file.is_some() {
+					existing.file = file;
+				}
+				return Vec::new();
+			}
+		}
+		let slot = old_index.map(|i| self.styles.sheets[i].slot);
+		let mut old_scopes: SmallVec<[Box<str>; 2]> = SmallVec::new();
+		let mut scoped_only = matches!(binding, Binding::Program(_));
+		if scoped_only {
+			for s in self.styles.sheets.iter().filter(|s| &*s.name == name) {
+				match &s.binding {
+					Binding::Program(scope) if s.layers.is_empty() => {
+						if !old_scopes.iter().any(|existing| existing == scope) {
+							old_scopes.push(scope.clone());
+						}
+					},
+					_ => {
+						scoped_only = false;
+						break;
+					},
+				}
+			}
+		}
 		let (sheet, errors) = binding.parse(name, source);
+		let new_layered = !sheet.layers.is_empty();
+		let new_scope = match &binding {
+			Binding::Program(scope) => Some(scope.clone()),
+			_ => None,
+		};
 		self.styles.remove_sheets(name);
 		let source = source.to_owned().into();
-		add_parsed(&mut self.styles, name, source, sheet, origin, slot, file, binding);
-		self.style_dirty();
+		let clean = errors.is_empty();
+		add_parsed(&mut self.styles, name, source, sheet, origin, slot, file, binding, clean);
+		if scoped_only
+			&& !new_layered
+			&& let Some(scope) = new_scope
+		{
+			self.style_dirty_scope(&scope);
+			for old_scope in &old_scopes {
+				if *old_scope != scope {
+					self.style_dirty_scope(old_scope);
+				}
+			}
+		} else {
+			self.style_dirty();
+		}
 		errors
 	}
 
@@ -1790,6 +1946,7 @@ impl Document {
 				Some(slot),
 				None,
 				Binding::Document,
+				true,
 			);
 			end += 1;
 			dirty = true;
@@ -1806,9 +1963,30 @@ impl Document {
 	/// Drops every author sheet named `name`, returning how many were there.
 	/// The user-agent sheet (`ua.css`) counts too.
 	pub fn remove_sheet(&mut self, name: &str) -> usize {
+		let mut scopes: SmallVec<[Box<str>; 2]> = SmallVec::new();
+		let mut scoped_only = true;
+		for s in self.styles.sheets.iter().filter(|s| &*s.name == name) {
+			match &s.binding {
+				Binding::Program(scope) if s.layers.is_empty() => {
+					if !scopes.iter().any(|existing| existing == scope) {
+						scopes.push(scope.clone());
+					}
+				},
+				_ => {
+					scoped_only = false;
+					break;
+				},
+			}
+		}
 		let removed = self.styles.remove_sheets(name);
 		if removed > 0 {
-			self.style_dirty();
+			if scoped_only && !scopes.is_empty() {
+				for scope in &scopes {
+					self.style_dirty_scope(scope);
+				}
+			} else {
+				self.style_dirty();
+			}
 		}
 		removed
 	}
@@ -1867,6 +2045,49 @@ impl Document {
 		let root = self.root();
 		self.mark_style(root);
 	}
+
+	/// Schedules a full re-match and recompute of `component`'s hosts and
+	/// what is below them, after a sheet of its own was added: its rules
+	/// select nothing outside. A host new since the last restyle re-matches
+	/// by itself. Without an index of hosts yet, the whole document does.
+	fn style_dirty_hosts(&mut self, component: &str) {
+		if self.styles.full {
+			return;
+		}
+		let attr = host_attribute();
+		let Some(filed) = self.styles.elements.value(attr, component) else {
+			return self.style_dirty();
+		};
+		let hosts: SmallVec<[NodeId; 4]> = filed
+			.iter()
+			.filter(|&id| {
+				self.nodes.get(id).is_some_and(|node| {
+					with_attribute_text(node.attr(attr), |value| value == Some(component))
+				})
+			})
+			.collect();
+		self.styles.selection_cache.clear();
+		for host in hosts {
+			self.nodes[host].style.cache.full_below = true;
+			self.mark_own_style(host);
+		}
+	}
+
+	/// Schedules a full re-match and recompute strictly below every
+	/// `[data-scope="<scope>"]` root after a confined program sheet changed.
+	fn style_dirty_scope(&mut self, scope: &str) {
+		if self.styles.full {
+			return;
+		}
+		self.styles.container_sizes.get_mut().clear();
+		self.styles.selection_cache.clear();
+		self.styles.walk.forget_shared();
+		let roots: SmallVec<[NodeId; 4]> = self.scope_roots(scope).into();
+		for root in roots {
+			self.nodes[root].style.cache.full_below = true;
+			self.mark_own_style(root);
+		}
+	}
 }
 
 /// Collects into `out` (cleared first) the rules matching element `node`
@@ -1878,19 +2099,20 @@ pub(super) fn match_rules(doc: &Document, node: NodeId, bloom: &Bloom, out: &mut
 	if n.tag().is_none() {
 		return;
 	}
+	let state = n.element_state;
 	let index = &doc.styles.index;
 	let active_scopes = index.active_scopes(doc, node);
 	let mut contexts = Contexts::for_walk(&index.scope_cache, doc);
 	let env = doc.media_env();
 	index.selectors.each(doc, node, |bucket| {
-		for entry in &bucket.entries {
+		bucket.each_matching(&active_scopes, |entry| {
 			let Some(proximity) =
-				entry.proximity(doc, node, bloom, &active_scopes, &mut contexts, Some(&env))
+				entry.proximity(doc, node, state, bloom, &active_scopes, &mut contexts, Some(&env))
 			else {
-				continue;
+				return;
 			};
 			let rule = &entry.rule;
-			let selector = &rule.selectors[usize::from(entry.selector)];
+			let selector = entry.selector();
 			note(&doc.styles, rule);
 			out.push(Matched {
 				rule: Rc::clone(rule),
@@ -1899,7 +2121,7 @@ pub(super) fn match_rules(doc: &Document, node: NodeId, bloom: &Bloom, out: &mut
 				pseudo: selector.pseudo_element,
 				seq: u16::try_from(out.len()).unwrap_or(u16::MAX),
 			});
-		}
+		});
 	});
 	if out.len() > 1 {
 		merge_duplicates(out);

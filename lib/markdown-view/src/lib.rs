@@ -32,7 +32,8 @@
 //!   with [`MarkdownView::fences`] each render records the blocks it drew
 //!   ([`MarkdownHandle::take_fences`]) for a host adding its own controls. With
 //!   [`MarkdownView::code_icons`] their Copy is an icon (`button.code-icon`, a
-//!   check once copied) named by its word.
+//!   check once copied) named by its word, and so is a language with an icon
+//!   (`span.code-lang`, `.tinted` with its GitHub color in `--lang`).
 //! - Code spans: newlines shown as spaces; `code.ref[data-go]` for artifact
 //!   paths; a `span.chip` color chip before a hex color; a commit hash (7 to 40
 //!   lowercase hex digits, digits and letters both, outside a link) a commit
@@ -164,12 +165,12 @@ use stencil_color::{Rgba, Rgba8};
 use stencil_diagram_view::attach_fence;
 use stencil_diff::layout;
 use stencil_highlight::{self as highlight, Grammar};
-use stencil_icons::{Icon, IconSet};
+use stencil_icons::{Icon, IconSet, language_color};
 use stencil_kit::{Button, ButtonHandle, IconButton, Tabs, decorative_icon, lazy_box};
 use stencil_markdown::{
 	Align, Block, CalloutKind, Cell, Definitions, DiffFile, DiffLine, DiffLineKind,
 	Document as MarkdownDocument, ImageSize, Inline, LengthUnit, ListItem, Options, Pane, Pill,
-	RunKind, SourceMap, StepsPart, Tile, TreeNode,
+	RunKind, SourceMap, StepsPart, Tile, TreeNode, extra_digits,
 	markup::{self, Element},
 	plain,
 };
@@ -455,6 +456,8 @@ pub enum Picture {
 		/// Shared, parsed vector image; no host-owned upload to release.
 		svg: Svg,
 	},
+	/// Waiting for a read to start or resume: keep a still chip and refresh it.
+	Queued,
 	/// Still loading: a placeholder holds `size` when known (no layout jump
 	/// when it arrives), else a chip shows.
 	Loading {
@@ -484,12 +487,19 @@ impl From<Picture> for Answer {
 /// A host's claim on an image ([`Answer::hold`]): what it keeps alive lives
 /// while any clone of the claim does.
 #[derive(Clone)]
-pub struct Hold(#[expect(dead_code, reason = "held for its reference count")] Rc<dyn Any>);
+pub struct Hold(Rc<dyn Any>);
 
 impl Hold {
 	/// A claim keeping `owner` alive, counted in its strong count.
 	pub fn new<T: Any>(owner: Rc<T>) -> Self {
 		Self(owner)
+	}
+
+	/// The host's owner of the picture actually drawn at `frame`, for
+	/// context actions that need the original without resolving its URL again.
+	pub fn owner_at<T: Any>(doc: &Document, frame: NodeId) -> Option<Rc<T>> {
+		let paint = doc.painted::<FramePaint>(frame)?;
+		Rc::clone(&paint.hold.as_ref()?.0).downcast().ok()
 	}
 }
 
@@ -505,7 +515,7 @@ impl PartialEq for Picture {
 			(Self::Ready { key: a, size: sa }, Self::Ready { key: b, size: sb }) => a == b && sa == sb,
 			(Self::Vector { svg: a }, Self::Vector { svg: b }) => a.ptr_eq(b),
 			(Self::Loading { size: a }, Self::Loading { size: b }) => a == b,
-			(Self::Missing, Self::Missing) => true,
+			(Self::Queued, Self::Queued) | (Self::Missing, Self::Missing) => true,
 			_ => false,
 		}
 	}
@@ -601,9 +611,10 @@ pub struct Hooks {
 	/// their tools, Open too, are titled with their words, so a host's sheet
 	/// may draw them as their icons.
 	pub sources:       bool,
-	/// Code blocks' Copy is an icon (a check once copied), its word its
-	/// tooltip and accessible name, for a compact head
-	/// ([`MarkdownView::code_icons`]).
+	/// Code blocks' language and Copy are icons (Copy a check once copied),
+	/// their words their tooltips and accessible names, for a compact head
+	/// ([`MarkdownView::code_icons`]). A language without an icon keeps its
+	/// word.
 	pub code_icons:    bool,
 	/// A plain click on a code span copies its text through
 	/// [`Self::on_copy`] ([`MarkdownView::copy_code`]).
@@ -922,9 +933,7 @@ impl Images {
 				return false;
 			}
 			let answer = on_image(doc, &slot.src);
-			let loading = matches!(answer.picture, Picture::Loading { .. });
-			show(doc, slot, answer);
-			loading
+			show(doc, slot, answer)
 		});
 	}
 }
@@ -944,9 +953,7 @@ fn fill(doc: &mut Document, hooks: &Hooks, mut slot: Slot) -> Option<Slot> {
 		Some(f) => f(doc, &slot.src),
 		None => Picture::Missing.into(),
 	};
-	let loading = matches!(answer.picture, Picture::Loading { .. });
-	show(doc, &mut slot, answer);
-	loading.then_some(slot)
+	show(doc, &mut slot, answer).then_some(slot)
 }
 
 /// A lone image as Markdown draws `![name](src)`: `span.md-img[role=img]`
@@ -973,16 +980,18 @@ enum ImageChild {
 }
 
 /// Shows `answer`'s picture in an image slot, keeping its hold: in the slot
-/// while it loads, in the frame's paint once drawn.
-fn show(doc: &mut Document, slot: &mut Slot, answer: Answer) {
+/// while it waits, in the frame's paint once drawn. Returns whether to refresh
+/// it.
+fn show(doc: &mut Document, slot: &mut Slot, answer: Answer) -> bool {
 	let Answer { picture, hold } = answer;
 	let size = match &picture {
 		Picture::Ready { size, .. } | Picture::Loading { size: Some(size) } => Some(*size),
 		Picture::Vector { svg } => Some(svg.size()),
-		Picture::Loading { size: None } | Picture::Missing => None,
+		Picture::Loading { size: None } | Picture::Queued | Picture::Missing => None,
 	};
 	let loading = matches!(picture, Picture::Loading { .. });
-	let (waiting, drawn) = if loading { (hold, None) } else { (None, hold) };
+	let pending = loading || picture == Picture::Queued;
+	let (waiting, drawn) = if pending { (hold, None) } else { (None, hold) };
 	slot.hold = waiting;
 	doc.toggle_class(slot.el, "loading", loading);
 	doc.toggle_class(slot.el, "missing", picture == Picture::Missing);
@@ -1016,7 +1025,7 @@ fn show(doc: &mut Document, slot: &mut Slot, answer: Answer) {
 				},
 			);
 		}
-		return;
+		return pending;
 	};
 	if slot.frame.is_none() {
 		let frame = std::cell::Cell::new(None);
@@ -1046,7 +1055,7 @@ fn show(doc: &mut Document, slot: &mut Slot, answer: Answer) {
 		slot.frame = frame.into_inner();
 	}
 	let Some(frame) = slot.frame else {
-		return;
+		return pending;
 	};
 	doc.set_intrinsic(frame, Some(size));
 	// A requested size may give the frame another ratio: the picture fits
@@ -1063,8 +1072,9 @@ fn show(doc: &mut Document, slot: &mut Slot, answer: Answer) {
 		Picture::Vector { svg } => {
 			doc.set_painted(frame, FramePaint { art: Art::Vector(svg), fit, hold: drawn });
 		},
-		Picture::Loading { .. } | Picture::Missing => doc.clear_painted(frame),
+		Picture::Loading { .. } | Picture::Queued | Picture::Missing => doc.clear_painted(frame),
 	}
+	pending
 }
 
 /// The vector image a frame shows while it is measured ([`plate`]).
@@ -1155,7 +1165,6 @@ struct FramePaint {
 	/// (`object-fit: contain`) instead of filling it.
 	fit:  Option<gfx::Size>,
 	/// The host's claim on what it draws.
-	#[expect(dead_code, reason = "held for its reference count")]
 	hold: Option<Hold>,
 }
 
@@ -1383,7 +1392,7 @@ impl MarkdownView {
 		self
 	}
 
-	/// Draws code blocks' Copy as an icon ([`Hooks::code_icons`]).
+	/// Draws code blocks' language and Copy as icons ([`Hooks::code_icons`]).
 	#[must_use]
 	pub const fn code_icons(mut self, icons: bool) -> Self {
 		self.hooks.code_icons = icons;
@@ -1543,7 +1552,10 @@ pub fn refresh_locale(doc: &mut Document, root: NodeId) {
 /// Localized chrome only; user text and explicitly labeled figures are not
 /// marked.
 enum LocalText {
+	/// The label of a fence without a language.
 	Fence,
+	/// The same drawn as an icon: its tooltip and accessible name.
+	FenceIcon,
 	/// A Copy button: "Copy", "Copied" while `copied`.
 	Copy {
 		label:  NodeId,
@@ -1591,12 +1603,20 @@ fn show_word(doc: &mut Document, node: NodeId, label: NodeId, word: Word, text: 
 	if word != Word::Tip {
 		doc.set_text(label, text);
 	}
-	if word != Word::Label {
-		doc.set_attr(node, "title", text.to_owned());
+	match word {
+		Word::Label => {},
+		Word::Tip => name_icon(doc, node, text),
+		Word::Both => {
+			doc.set_attr(node, "title", text.to_owned());
+		},
 	}
-	if word == Word::Tip {
-		doc.set_attr(node, "aria-label", text.to_owned());
-	}
+}
+
+/// Names `node`, drawn as an icon alone, `text`: its tooltip and accessible
+/// name.
+fn name_icon(doc: &mut Document, node: NodeId, text: &str) {
+	doc.set_attr(node, "title", text.to_owned());
+	doc.set_attr(node, "aria-label", text.to_owned());
 }
 
 fn set_local_text(doc: &mut Document, node: NodeId, text: LocalText) {
@@ -1607,6 +1627,7 @@ fn set_local_text(doc: &mut Document, node: NodeId, text: LocalText) {
 fn update_local_text(doc: &mut Document, node: NodeId) {
 	match doc.state::<LocalText>(node) {
 		Some(LocalText::Fence) => doc.set_text(node, &stencil_i18n::tr!("fence.text")),
+		Some(LocalText::FenceIcon) => name_icon(doc, node, &stencil_i18n::tr!("fence.text")),
 		Some(&LocalText::Copy { label, word, copied }) => {
 			let text = if copied {
 				stencil_i18n::tr!("controls.copied")
@@ -1707,7 +1728,7 @@ impl MarkdownHandle {
 		self.opts = opts;
 	}
 
-	/// Sets whether code blocks' Copy is an icon (see
+	/// Sets whether code blocks' language and Copy are icons (see
 	/// [`MarkdownView::code_icons`]) for the next [`Self::set_source`].
 	pub const fn set_code_icons(&mut self, icons: bool) {
 		self.dirty |= self.hooks.code_icons != icons;
@@ -2706,8 +2727,8 @@ impl<'b> Builder<'b> {
 	/// ([`Hooks::copy_code`]): one press with no modifier that left nothing
 	/// selected (a drag selects instead; a double click's second press
 	/// selects the span), on a span outside a link that did not land on one
-	/// a host drew in it (`[href]`, `[data-href]`: a file path that opens).
-	/// It reads `.copied` for [`COPIED_MS`].
+	/// a host drew in it (`[href]`, `[data-href]`: a file path or URL that
+	/// opens). It reads `.copied` for [`COPIED_MS`].
 	fn copyable(&mut self, code: NodeId, text: String) {
 		self.doc.add_class(code, "copyable");
 		let on_copy = self.hooks.on_copy.clone();
@@ -3797,12 +3818,7 @@ impl<'b> Builder<'b> {
 		let head = self.el(wrap, Tag::Div, &["code-head"]);
 		let label = self.el(head, Tag::Span, &[]);
 		let lang = lang.to_ascii_lowercase();
-		if lang.is_empty() {
-			let text = self.doc.append_text(label, "");
-			set_local_text(self.doc, text, LocalText::Fence);
-		} else {
-			self.text(label, &lang);
-		}
+		self.language(label, &lang);
 		let source_range = self.backing.and_then(|source| source.substr_range(text));
 		let full: Arc<str> = Arc::from(text);
 		let copied = 0..text.len();
@@ -3887,6 +3903,38 @@ impl<'b> Builder<'b> {
 			self.highlight(Grammar::Name(lang), lines);
 		}
 		wrap
+	}
+
+	/// Draws code block language `lang` (lowercased; empty for none) in its
+	/// head's `label`: its word, or its icon with [`Hooks::code_icons`] when it
+	/// has one.
+	fn language(&mut self, label: NodeId, lang: &str) {
+		let icon = self
+			.hooks
+			.code_icons
+			.then(|| Icon::for_language(if lang.is_empty() { "text" } else { lang }))
+			.flatten();
+		let Some(icon) = icon else {
+			if lang.is_empty() {
+				let text = self.doc.append_text(label, "");
+				set_local_text(self.doc, text, LocalText::Fence);
+			} else {
+				self.text(label, lang);
+			}
+			return;
+		};
+		self.doc.add_class(label, "code-lang");
+		self.doc.set_attr(label, "role", "img");
+		if let Some(color) = language_color(lang) {
+			self.doc.add_class(label, "tinted");
+			self.doc.style(label).var("--lang", &color.to_string());
+		}
+		self.icon(label, icon, &[]);
+		if lang.is_empty() {
+			set_local_text(self.doc, label, LocalText::FenceIcon);
+		} else {
+			name_icon(self.doc, label, lang);
+		}
 	}
 
 	/// Mounts a Copy button in `head` that hands `text[range]` to
@@ -4640,13 +4688,6 @@ struct ListShape {
 	tasks: bool,
 }
 
-/// Digits past the first in the last number of an ordered list of `items`
-/// counting from `start`; `None` when every number has one digit.
-fn extra_digits(start: u64, items: usize) -> Option<u32> {
-	let last = start.saturating_add((items as u64).saturating_sub(1));
-	last.checked_ilog10().filter(|&extra| extra > 0)
-}
-
 /// The inline children of a container node.
 const fn children<'n, 'a>(node: &'n Inline<'a>) -> Option<&'n [Inline<'a>]> {
 	match node {
@@ -4956,8 +4997,10 @@ mod tests {
 
 			let doc: &Document = &doc;
 			assert_eq!(doc.text_content(labels[0]), fence);
-			assert_eq!(doc.text_content(labels[1]), fence);
-			assert_eq!(doc.text_content(labels[2]), "text");
+			for name in ["title", "aria-label"] {
+				assert_eq!(attr(doc, labels[1], name), fence);
+				assert_eq!(attr(doc, labels[2], name), "text");
+			}
 			assert_eq!(doc.text_content(copy), copied);
 			assert!(doc.text_content(icon_copy).is_empty());
 			for name in ["title", "aria-label"] {

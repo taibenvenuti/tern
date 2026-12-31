@@ -341,6 +341,7 @@ fn mount_block(ui: &mut Document, body: NodeId, id: u64, root: Place) -> GitView
 		INSPECTOR,
 		super::diff::SHEET,
 		DIFF,
+		super::comment::SHEET,
 		PHONE,
 		REPO_PHONE,
 		CODE,
@@ -571,6 +572,8 @@ impl Reaction for Git {
 		// Hidden inspectors keep linked worktrees and composer drafts.
 		let mut retained = sheet_roots(app, &mounted(app));
 		retained.extend(super::prefs::git::retained_root(app));
+		#[cfg(native)]
+		retained.extend(app.opens.reviewing().cloned());
 		app.session.retain_repos(&retained);
 		#[cfg(native)]
 		crate::plugins::reviews_rendered(app);
@@ -1141,7 +1144,11 @@ pub fn pane_dir(app: &Tern) -> Result<Place, String> {
 	Ok(Place::new(pane_host(app, pane)?, pane.dir.path.clone()))
 }
 
-fn pane_host(app: &Tern, pane: &Pane) -> Result<crate::session::hosts::HostId, String> {
+/// The host of `pane`'s directory, as [`pane_dir`] finds it.
+///
+/// # Errors
+/// The machine its shell reported is not attached to Tern.
+pub(super) fn pane_host(app: &Tern, pane: &Pane) -> Result<crate::session::hosts::HostId, String> {
 	use crate::session::hosts;
 
 	let Some(name) = pane.dir.host.as_deref() else {
@@ -1232,6 +1239,17 @@ pub fn repo_mut(app: &mut Tern, id: u64) -> Option<&mut RepoSession> {
 pub fn with_repo(app: &mut Tern, id: u64, f: impl FnOnce(&mut RepoSession, &mut Notes)) {
 	if let Some(root) = root(app, id) {
 		app.session.repos.with(&root, f);
+	}
+}
+
+/// Finds in block `id`'s open diff, else searches its graph.
+pub fn find(app: &mut Tern, id: u64) {
+	if repo(app, id).is_some_and(|r| r.open.is_some()) {
+		diff::open_search(app, id);
+	} else {
+		with_repo(app, id, |repo, _| repo.open_search());
+		app.render();
+		graph::focus_search(app, id);
 	}
 }
 

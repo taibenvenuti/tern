@@ -1,9 +1,8 @@
 //! GitHub blocks (`Body::GitHub`): a github.com repository's pull requests,
 //! issues and Actions runs drawn natively, each with its list.
 //!
-//! A block shows one page ([`Target`]): its toolbar ([`head`]: Back,
-//! Forward, where it is, Reload and ↗, which opens the page in the
-//! default browser) over the page's view: the lists ([`list`]), a pull
+//! A block shows one page ([`Target`]): its toolbar ([`head`]) over
+//! the page's view: the lists ([`list`]), a pull
 //! request ([`pull`]: its conversation and the [`commits`], [`checks`] and
 //! [`files`] tabs), an issue ([`issue`]) or a run ([`run`]). Pull requests
 //! and issues share their conversation ([`timeline`]), the facts beside it
@@ -48,7 +47,7 @@ use tern_icons::Icon;
 use super::{Tern, services::Capability};
 use crate::{
 	github::{Act, Fail, Page, Query, Repo, Slot, State, Target, model},
-	session::{GitHubBlock, Pane, file::Where},
+	session::{GitHubBlock, Pane, file::Where, hosts::on_this_machine},
 };
 
 /// The toolbar, the state card and what every page shares.
@@ -71,6 +70,16 @@ pub(super) const FRESH_PAGE: f64 = 30_000.0;
 pub(super) const FRESH_LIVE: f64 = 8_000.0;
 /// How long a repository's facts stand (ms).
 const FRESH_REPO: f64 = 600_000.0;
+
+/// A list whose repository a remote pane's host was asked for ([`list`]).
+pub struct Finding {
+	/// The pane it was asked from.
+	pane: u64,
+	/// The list to open.
+	page: Page,
+	/// The host's answer.
+	rx:   flume::Receiver<Result<Option<Repo>, String>>,
+}
 
 /// A mounted GitHub block.
 pub struct GitHubView {
@@ -192,8 +201,10 @@ pub(in crate::view) fn install(app: &mut Tern) {
 }
 
 /// Takes what landed: answers show on the next presentation; each change
-/// that finished says how it went in a toast.
+/// that finished says how it went in a toast; a repository a host named
+/// opens its list.
 fn poll(app: &mut Tern) {
+	poll_finding(app);
 	let now = app.ui.now;
 	for crate::github::Acted { act, result } in app.github.poll(now) {
 		match result {
@@ -442,12 +453,33 @@ fn failure(fail: &Fail) -> (std::borrow::Cow<'static, str>, std::borrow::Cow<'st
 
 /// Signs `gh` in: a tab beside the block runs `gh auth login`, whose
 /// prompts the user answers there.
+///
+/// On Windows, when native `gh` is not installed and a default WSL distribution
+/// is registered, runs `gh auth login` inside that distribution's login shell
+/// so it authenticates the same `gh` that [`crate::github::query`] invokes.
 fn sign_in(app: &mut Tern, id: u64) {
 	let cwd = app.session.pane(id).map(|p| p.dir.path.clone());
+	#[cfg(windows)]
+	if crate::session::hosts::on_this_machine(crate::session::hosts::host_of(app.session.space))
+		&& !crate::github::query::native_gh_installed()
+		&& let Some(distro) = crate::pathlink::default_distro()
+	{
+		let args = crate::github::query::wsl_gh_interactive_args(distro, "/tmp", &[
+			"auth",
+			"login",
+			"--hostname",
+			"github.com",
+			"--web",
+		]);
+		app.session
+			.new_tab_program(cwd, String::from("wsl.exe"), args);
+		app.render();
+		return;
+	}
 	app.session.new_tab_with(crate::session::Launch {
 		cwd,
 		command: Some(String::from("gh auth login --hostname github.com --web")),
-		block: None,
+		..Default::default()
 	});
 	app.render();
 }
@@ -648,6 +680,23 @@ fn link(doc: &Document, node: NodeId) -> Option<String> {
 	(!inner_button).then_some(url)
 }
 
+/// Opens the find in the job's log GitHub block `id` shows.
+pub fn find_in_log(app: &mut Tern, id: u64) {
+	run::open_find(app, id);
+}
+
+/// Whether that find is open.
+pub fn finding_in_log(app: &Tern, id: u64) -> bool {
+	run::finding(app, id)
+}
+
+/// Closes that find.
+pub fn close_find(app: &mut Tern, id: u64) {
+	if run::finding(app, id) {
+		run::toggle_find(app, id);
+	}
+}
+
 /// Opens `target` in a GitHub block ([`crate::session::Session::open_github`]:
 /// the focused one, one in the tab, else a new one beside the focused
 /// pane).
@@ -680,10 +729,82 @@ pub fn route(app: &mut Tern, id: u64, url: &str) -> bool {
 /// Opens the focused pane's repository's `page` list (the palette's List
 /// pull requests, List issues, List Actions runs).
 ///
-/// The repository of the
-/// focused GitHub block, else of the checkout the focused pane is in.
+/// The repository of the focused GitHub block, else of the checkout the
+/// focused pane is in. A remote pane's host names its own: the list opens
+/// once it answers ([`poll_finding`]).
 pub fn list(app: &mut Tern, page: Page) {
-	let Some(repo) = focused_repo(app) else {
+	app.github_finding = None;
+	let repo = match app.session.focused() {
+		Some(pane) if let Some(block) = pane.github() => Some(block.target.repo().clone()),
+		Some(pane) => match super::git::pane_host(app, pane) {
+			Ok(host) if on_this_machine(host) => crate::github::repo_at(&pane.dir.path),
+			Ok(host) => {
+				let pane = pane.id;
+				let (tx, rx) = flume::bounded(1);
+				let wake = app.service_wake(Capability::GitHub);
+				app.github_finding = Some(Finding { pane, page, rx });
+				app.session.find_github(
+					host,
+					pane,
+					Box::new(move |found| {
+						let _ = tx.send(found);
+						wake.wake();
+					}),
+				);
+				return;
+			},
+			Err(why) => {
+				stencil_kit::toast_level(
+					&mut app.ui,
+					ToastLevel::Error,
+					&tr!("github.cannot_find_repo"),
+					&why,
+				);
+				return;
+			},
+		},
+		None => None,
+	};
+	show_list(app, repo, page);
+}
+
+/// Opens the list a remote pane's host named the repository of, or says in
+/// a toast why it cannot. A user who went on to another pane meanwhile is
+/// left there: nothing opens.
+fn poll_finding(app: &mut Tern) {
+	let Some(finding) = &app.github_finding else {
+		return;
+	};
+	let (pane, page) = (finding.pane, finding.page);
+	let found = match finding.rx.try_recv() {
+		Ok(found) => found,
+		Err(flume::TryRecvError::Empty) => return,
+		// The connection went with the ask: nobody answers.
+		Err(flume::TryRecvError::Disconnected) => {
+			app.github_finding = None;
+			return;
+		},
+	};
+	app.github_finding = None;
+	if app.session.focus_id() != Some(pane) {
+		tracing::debug!(pane, "the user left the pane a GitHub list was asked from");
+		return;
+	}
+	match found {
+		Ok(repo) => show_list(app, repo, page),
+		Err(why) => stencil_kit::toast_level(
+			&mut app.ui,
+			ToastLevel::Error,
+			&tr!("github.cannot_find_repo"),
+			&why,
+		),
+	}
+}
+
+/// Opens `repo`'s `page` list; without one, says that the focused pane's
+/// folder has no github.com remote.
+fn show_list(app: &mut Tern, repo: Option<Repo>, page: Page) {
+	let Some(repo) = repo else {
 		stencil_kit::toast_level(
 			&mut app.ui,
 			ToastLevel::Error,
@@ -700,19 +821,6 @@ pub fn list(app: &mut Tern, page: Page) {
 		Page::Pulls | Page::Pull => Target::Pulls { repo, state: State::Open, query: String::new() },
 	};
 	open(app, target);
-}
-
-/// The repository the focused pane is about: a GitHub block's, else that
-/// of the checkout its folder is in (on this machine).
-fn focused_repo(app: &Tern) -> Option<Repo> {
-	let pane = app.session.focused()?;
-	if let Some(block) = pane.github() {
-		return Some(block.target.repo().clone());
-	}
-	if !crate::session::hosts::on_this_machine(crate::session::hosts::host_of(pane.id)) {
-		return None;
-	}
-	crate::github::repo_at(&pane.dir.path)
 }
 
 /// Whether the palette offers the GitHub lists: in windows that ask
@@ -797,6 +905,25 @@ mod tests {
 	}
 
 	#[test]
+	fn toolbar_close_leaves_the_focused_terminal_beside_it_open() {
+		let (mut app, _dir) = window();
+		app.ui.set_viewport(1400.0, 900.0, 1.0);
+		let term = app.session.focus_id().expect("a terminal");
+		let repo = Repo::new("stencil-hq", "tern");
+		super::open(&mut app, Target::Pull { repo, number: 91, tab: PullTab::Conversation });
+		app.session.focus(term);
+		app.render();
+		stencil_window::update(&mut app, 1000.0);
+
+		let close = app.ui.query_all(".gh-tb .tn-bar-x").unwrap()[0];
+		let at = center(&mut app, close);
+		press(&mut app, PointerButton::Primary, at, at);
+
+		assert!(blocks(&app).is_empty());
+		assert_eq!(app.session.focus_id(), Some(term));
+	}
+
+	#[test]
 	fn right_click_copy_copies_the_text_selected_in_the_block() {
 		let (mut app, _dir) = window();
 		app.ui.set_viewport(1600.0, 1000.0, 1.0);
@@ -853,6 +980,93 @@ mod tests {
 		found.into_iter().map(|n| app.ui.text_content(n)).collect()
 	}
 
+	#[cfg(desktop)]
+	#[test]
+	fn github_lists_open_from_a_remote_pane_for_the_repository_its_host_names() {
+		use std::fs;
+
+		use stencil_harness::{Session as Harness, Viewport};
+		use stencil_i18n::tr;
+
+		let dir = tempfile::tempdir().expect("checkout");
+		let git = dir.path().join(".git");
+		fs::create_dir_all(git.join("objects")).expect("objects");
+		fs::create_dir_all(git.join("refs")).expect("refs");
+		fs::write(git.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+		fs::write(
+			git.join("config"),
+			"[remote \"origin\"]\n\turl = git@github.com:stencil-hq/tern.git\n",
+		)
+		.expect("a GitHub origin");
+		let mut window = Harness::<Tern>::new(Vec::new()).expect("a GPU and a boot");
+		let viewport = Viewport { width: 900.0, height: 700.0, scale: 1.0 };
+		window
+			.open("github-remote", dir.path().to_owned(), viewport, false, "")
+			.expect("a window");
+		let run = |window: &mut Harness<Tern>, line: &str| {
+			let (result, _) = window.control(line);
+			result.unwrap_or_else(|e| panic!("{line}: {e}"));
+		};
+		for line in [
+			"locale en",
+			"ready",
+			"github fixtures goldens/fixtures/github",
+			"remote loopback can@devbox",
+		] {
+			run(&mut window, line);
+		}
+		let remote_pane = |window: &mut Harness<Tern>, dir: &std::path::Path| {
+			let app = window.app();
+			app.session.new_tab_in(dir.to_owned());
+			let id = app.session.focus_id().expect("a pane");
+			assert!(!super::on_this_machine(crate::session::hosts::host_of(id)));
+			app.render();
+			id
+		};
+		for (command, page) in [
+			("List pull requests", "pulls"),
+			("List issues", "issues"),
+			("List Actions runs", "actions"),
+		] {
+			let pane = remote_pane(&mut window, dir.path());
+			run(&mut window, &format!("palette {command}"));
+			run(&mut window, "key Enter");
+			run(&mut window, "github wait");
+			let app = window.app();
+			let block = app.session.focused().and_then(|p| p.github());
+			let url = block.expect("a GitHub block").target.url();
+			assert!(url.starts_with("https://github.com/stencil-hq/tern/"), "{command}: {url}");
+			assert!(url.contains(page), "{command}: {url}");
+			assert_ne!(app.session.focus_id(), Some(pane));
+			assert!(texts(app, ".toast").is_empty(), "{command}");
+		}
+		let opened = blocks(window.app()).len();
+
+		// Whoever moved on before the host answered stays where they are.
+		let asked = remote_pane(&mut window, dir.path());
+		let app = window.app();
+		super::list(app, super::Page::Pulls);
+		app.session.new_tab_in(dir.path().to_owned());
+		// The keyboard moves along as the app draws: until then the pane left
+		// would claim the focus back.
+		app.render();
+		let elsewhere = app.session.focus_id();
+		assert_ne!(elsewhere, Some(asked));
+		run(&mut window, "github wait");
+		let app = window.app();
+		assert_eq!(app.session.focus_id(), elsewhere);
+		assert_eq!(blocks(app).len(), opened);
+
+		let bare = tempfile::tempdir().expect("no checkout");
+		remote_pane(&mut window, bare.path());
+		run(&mut window, "palette List pull requests");
+		run(&mut window, "key Enter");
+		run(&mut window, "github wait");
+		let app = window.app();
+		assert_eq!(texts(app, ".toast [part=text]"), [tr!("github.no_repo")]);
+		assert_eq!(blocks(app).len(), opened);
+	}
+
 	/// A pull request's diff: a thread shows under its line, one on the whole
 	/// file above the diff, and an outdated one folded under what is left of
 	/// its code, opening on a press; copying takes the code alone; opening a
@@ -864,10 +1078,8 @@ mod tests {
 		app.ui.set_viewport(1600.0, 1000.0, 1.0);
 		let repo = dir.path().join("stencil-hq/tern");
 		std::fs::create_dir_all(repo.join("contents/src")).expect("fixture dir");
-		let pull = concat!(
-			env!("CARGO_MANIFEST_DIR"),
-			"/goldens/fixtures/github/stencil-hq/tern/pull-91.json"
-		);
+		let pull = stencil_checkout::crate_dir!()
+			.join("goldens/fixtures/github/stencil-hq/tern/pull-91.json");
 		std::fs::copy(pull, repo.join("pull-91.json")).expect("fixture");
 		let line = |i: u32| format!("let x{i} = {i};");
 		let new: Vec<String> = (1..=60)
@@ -960,7 +1172,7 @@ mod tests {
 		let term = app.session.focus_id().expect("a terminal");
 		let click = |app: &mut Tern, url: &str, alt: bool| {
 			let mods = Modifiers { alt, ..Modifiers::default() };
-			crate::view::follow_link(app, term, url, mods, true);
+			crate::view::follow_link(app, term, url, mods, true, crate::view::LinkOrigin::InApp);
 		};
 		click(&mut app, "https://github.com/stencil-hq/tern/pull/91/files", false);
 		let repo = Repo::new("stencil-hq", "tern");

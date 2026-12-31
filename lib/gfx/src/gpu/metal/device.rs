@@ -19,7 +19,7 @@ use objc2_metal::{
 	MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
 	MTLCommandQueue, MTLCompareFunction, MTLCounterSamplingPoint, MTLCounterSet,
 	MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLGPUFamily, MTLLanguageVersion,
-	MTLOrigin, MTLResourceOptions, MTLSize,
+	MTLOrigin, MTLPurgeableState, MTLResource, MTLResourceOptions, MTLSize,
 };
 use parking_lot::{Condvar, Mutex};
 use stencil_thread::PriorityMutex;
@@ -312,16 +312,21 @@ impl Device {
 		autoreleasepool(|_| resources::iosurface_texture(&self.shared, label, surface, size))
 	}
 
-	/// The serial of the last command buffer committed: the order they were
-	/// committed in, from 1 (0: none yet).
-	pub(in crate::gpu) fn committed(&self) -> u64 {
-		self.shared.flight.committed()
+	/// Lets the system take `texture`'s memory whenever it runs short
+	/// (`volatile`: it no longer counts toward the process's footprint), or
+	/// keeps it from then on. Whether its texels are still there.
+	pub(in crate::gpu) fn set_volatile(texture: &Texture, volatile: bool) -> bool {
+		let state = if volatile {
+			MTLPurgeableState::Volatile
+		} else {
+			MTLPurgeableState::NonVolatile
+		};
+		texture.raw().setPurgeableState(state) != MTLPurgeableState::Empty
 	}
 
-	/// The highest serial ([`Self::committed`]) up to which every command
-	/// buffer completed.
-	pub(in crate::gpu) fn completed(&self) -> u64 {
-		self.shared.flight.completed()
+	#[cfg(test)]
+	pub(in crate::gpu) fn purge(texture: &Texture) {
+		texture.raw().setPurgeableState(MTLPurgeableState::Empty);
 	}
 
 	fn queue(
@@ -857,6 +862,14 @@ impl backend::Device<Metal> for Device {
 		autoreleasepool(|_| Stopwatch::new(&self.shared, set, laps))
 			.map_err(|error| self.shared.faults.raise(error))
 			.ok()
+	}
+
+	fn committed(&self) -> u64 {
+		self.shared.flight.committed()
+	}
+
+	fn completed(&self) -> u64 {
+		self.shared.flight.completed()
 	}
 
 	fn wait(&self) {

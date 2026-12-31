@@ -47,7 +47,7 @@ use tern_icons::Icon;
 
 use super::Panel;
 use crate::{
-	session::git::annotations::{Annotations, Source},
+	session::git::annotations::{Annotations, Source, Tone},
 	view::{
 		Tern,
 		git::{
@@ -616,7 +616,7 @@ struct SlotData {
 }
 
 impl SlotData {
-	fn badges<'a>(&'a self, entry: &'a Entry) -> impl Iterator<Item = (&'a str, &'a str)> {
+	fn badges<'a>(&'a self, entry: &'a Entry) -> impl Iterator<Item = (&'a str, &'a str, Tone)> {
 		entry
 			.change
 			.and(self.annotations.as_ref())
@@ -1761,8 +1761,9 @@ fn patch_row(doc: &mut Document, data: &SlotData, row: NodeId, at: usize) {
 					}
 					if has_badges {
 						<span class="ki-badges">
-							for (owner, label) in badges, key = owner.to_owned() {
-								<span class="ki-badge">{label}</span>
+							for (owner, label, tone) in badges, key = owner.to_owned() {
+								<span class="ki-badge" class:warn={tone == Tone::Warning}
+									class:bad={tone == Tone::Error} class:ok={tone == Tone::Success}>{label}</span>
 							}
 						</span>
 					}
@@ -1821,12 +1822,16 @@ fn under(entries: &[Entry], path: &str) -> Vec<String> {
 /// repository's block: the tab's git block on that repository, else the
 /// one glimpsed over the tab ([`glimpsed`]), else a new one glimpsed there,
 /// which shows the diff alone; the working tree selected, so no commit's
-/// inspector stays beside it.
+/// inspector stays beside it. A review of that working tree glimpsed over
+/// the tab shows the file instead ([`git::review::show`]).
 fn open(app: &mut Tern, sheet: Sheet, request: DiffRequest, mode: OpenMode) {
 	let Some(root) = sheet.root(app) else {
 		return;
 	};
 	let own = matches!(sheet, Sheet::Block(id) if git::root(app, id).as_ref() == Some(&root));
+	if !own && git::review::show(app, &root, &request, mode) {
+		return;
+	}
 	if !own {
 		if git::block_for(app, &root)
 			.or_else(|| glimpsed(app, &root))
@@ -2149,8 +2154,8 @@ mod tests {
 		for (owner, label) in [("z", "Checked"), ("a", "Generated")] {
 			annotations.set(owner, Set {
 				files: BTreeMap::from([
-					(String::from("new.rs"), String::from(label)),
-					(String::from("same.rs"), String::from("Hidden")),
+					(String::from("new.rs"), (String::from(label), Tone::Success)),
+					(String::from("same.rs"), (String::from("Hidden"), Tone::Info)),
 				]),
 				..Set::default()
 			});
@@ -2159,7 +2164,7 @@ mod tests {
 			source: Some(Source::Worktree(Some(
 				crate::session::git::annotations::WorktreeSide::Staged,
 			))),
-			files: BTreeMap::from([(String::from("new.rs"), String::from("Index"))]),
+			files: BTreeMap::from([(String::from("new.rs"), (String::from("Index"), Tone::Warning))]),
 			..Set::default()
 		});
 		let mut changed = entry("new.rs");

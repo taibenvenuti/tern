@@ -21,6 +21,8 @@ impl Canvas {
 	) {
 		let View { px: [w, h], scale, device: device_scale, clear, clip, window, drawable } = view;
 		let key = view_key(&view);
+		#[cfg(any(target_os = "macos", target_os = "ios"))]
+		self.rouse();
 		self.replay.reset();
 		self.leaves.begin(me.is_some() && drawable.is_none());
 		self.timings.created = 0;
@@ -65,7 +67,8 @@ impl Canvas {
 		self.targets.sense = None;
 		let root = Tex::Frame;
 		let c = clear.clamp().premultiply();
-		self.frame.frame_dims = view.frame_dims(sh);
+		let held = self.frame.frame_target.as_ref().map(|t| [t.w, t.h]);
+		self.frame.frame_dims = view.frame_dims(sh, held);
 		if drawable.is_none() {
 			self.ensure_frame(sh, device, view);
 		}
@@ -708,7 +711,7 @@ impl Canvas {
 						path,
 						(*rule, *edges),
 						placed(transform),
-						self.damage.hashes.cmd[at],
+						self.damage.hashes.command(at),
 					);
 				},
 				// Their uploads stay only while plans ask for them: no replay.
@@ -732,7 +735,7 @@ impl Canvas {
 				_ => self.plan_leaf((scene, cmd), sh, surf, at),
 			}
 			if !matches!(cmd, Cmd::PushLayer(_) | Cmd::Fragment { .. }) {
-				let hash = super::prims::lcd_hash(self.damage.hashes.cmd[at], surf, cmd);
+				let hash = super::prims::lcd_hash(self.damage.hashes.command(at), surf, cmd);
 				self.finish_item(sh, surf, hash);
 			}
 		}
